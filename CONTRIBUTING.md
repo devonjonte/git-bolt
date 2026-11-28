@@ -6,12 +6,12 @@
 
 - Rust stable toolchain (edition 2024) with `rustfmt` and `clippy`
 - `cargo-nextest`
-- Git 2.56 or newer (required for native config hooks tested by the overlay integration tests)
+- Git 2.56 or newer (required for native config hooks tested by the integration suite)
 - Python 3
 
 ## How to propose a change
 
-Open an issue or pull request describing the problem, the proposed change, and which mode (overlay, conversion, or BLAKE3-only) it affects. Reviews are performed by Jason Hadler and may include automated or AI-assisted review passes.
+Open an issue or pull request describing the problem and the proposed change. Reviews are performed by Jason Hadler and may include automated or AI-assisted review passes.
 
 Contributions are accepted under the repository's four-license choice ([MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt)).
 
@@ -28,16 +28,16 @@ python3 tools/land.py                      # on a clean committed tree before la
 
 1. `cargo fetch --locked`
 2. `cargo fmt -- --check`
-3. `python3 tools/counts.py` (enforces zero `unsafe`, `debug_assert!`, truncation lint overrides, `Drop` impls, and BLAKE3-only isolation)
+3. `python3 tools/counts.py` (enforces zero `unsafe`, `debug_assert!`, truncation lint overrides, and `Drop` impls)
 4. `cargo clippy --all-targets --locked -- -D warnings`
 5. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
 6. `cargo nextest run --locked`
 7. `cargo test --doc --locked`
-8. `python3 tools/controls.py` (verifies all 12 planted-fault controls fail the test suite)
+8. `python3 tools/controls.py` (verifies all 6 planted-fault controls fail the test suite)
 
 ## Rules to keep in mind
 
-- Keep `src/b3_store/` completely independent of Git and SHA-1. The converted repository engine must never depend on stock `git` or SHA-1 code, so `tools/counts.py` rejects any reference to `crate::git`, `crate::overlay`, or `std::process::Command` under `src/b3_store/`.
+- Keep `git-bolt` small and focused on the stock-Git overlay. Prototype BLAKE3-only storage work belongs in its own repository so `git-bolt` users depend on minimal code.
 - Run integration tests via `cargo nextest run --locked`, not plain `cargo test`. A test named `aaa_require_nextest` runs first and fails under plain `cargo test` so you notice immediately; `nextest` isolates each test in its own process, which keeps environment variables and temporary repositories from interfering across tests. `cargo test --doc --locked` is allowed because `nextest` does not run doctests.
 - Add a planted-fault control in `tools/controls.py` whenever you add a new verification check, proving that removing the check makes at least one test fail.
 - Keep `Cargo.toml` minimal. Avoid adding runtime dependencies without a clear, compelling reason.

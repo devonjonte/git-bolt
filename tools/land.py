@@ -32,7 +32,7 @@ def main():
 
     run(["cargo", "fetch", "--locked"], "cargo fetch")
     run(["cargo", "fmt", "--", "--check"], "rustfmt check")
-    run([sys.executable, "tools/counts.py"], "shipped safety counts + Stage 4 zero-SHA-1 isolation")
+    run([sys.executable, "tools/counts.py"], "shipped safety counts")
     run(["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], "clippy (-D warnings)")
     doc_env = os.environ.copy()
     doc_env["RUSTDOCFLAGS"] = "-D warnings"

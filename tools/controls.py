@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Planted-fault verification controls for git-bolt (Stages 1-3 AND Stage 4 b3-only)."""
+"""Planted-fault verification controls for git-bolt."""
 
 import os
 import shutil
@@ -11,76 +11,40 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CONTROLS = [
     (
-        "stage1_skip_bolt_tree_compare",
+        "skip_bolt_tree_compare",
         "src/overlay.rs",
         "if actual_tree != *expected_tree {",
         "if false && actual_tree != *expected_tree {",
     ),
     (
-        "stage1_skip_bolt_parent_compare",
+        "skip_bolt_parent_compare",
         "src/overlay.rs",
         "if actual_p != *exp_p {",
         "if false && actual_p != *exp_p {",
     ),
     (
-        "stage3_ignore_missing_error_policy",
+        "ignore_missing_error_policy",
         "src/overlay.rs",
         '"error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
         '"error" => {},',
     ),
     (
-        "stage3_ignore_malformed_ref_tx_line",
+        "ignore_malformed_ref_tx_line",
         "src/overlay.rs",
         'return Err("malformed reference-transaction record: missing second ASCII space".into());',
         "continue;",
     ),
     (
-        "stage3_disable_no_shallow_enforcement",
+        "disable_no_shallow_enforcement",
         "src/overlay.rs",
         "let is_graft = allow_shallow && repo.shallow.contains(&oid);",
         "let is_graft = repo.shallow.contains(&oid);",
     ),
     (
-        "stage3_allow_conflicting_expect_pin",
+        "allow_conflicting_expect_pin",
         "src/overlay.rs",
         '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
-    ),
-    (
-        "stage4_skip_b3pack_chunk_check",
-        "src/b3_store/pack.rs",
-        "if actual != stored_hashes[ci] {",
-        "if false && actual != stored_hashes[ci] {",
-    ),
-    (
-        "stage4_skip_b3pack_object_oid_check",
-        "src/b3_store/pack.rs",
-        "if actual != e.oid {",
-        "if false && actual != e.oid {",
-    ),
-    (
-        "stage4_skip_b3wire_chunk_verify",
-        "src/b3_store/wire.rs",
-        "if actual != want {",
-        "if false && actual != want {",
-    ),
-    (
-        "stage4_skip_b3index_checksum",
-        "src/b3_store/index.rs",
-        "if actual_sum != stored_sum {",
-        "if false && actual_sum != stored_sum {",
-    ),
-    (
-        "stage4_skip_legacy_map_checksum",
-        "src/b3_store/audit.rs",
-        "if actual_sum != stored_sum {",
-        "if false && actual_sum != stored_sum {",
-    ),
-    (
-        "stage4_skip_audit_log_tamper_check",
-        "src/b3_store/audit.rs",
-        "if computed != entry_b3 {",
-        "if false && computed != entry_b3 {",
     ),
 ]
 

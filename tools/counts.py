@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Shipped-code safety counts AND Stage 4 zero-SHA-1 isolation enforcement for git-bolt.
+"""Shipped-code safety counts for git-bolt.
 
-    python3 tools/counts.py              # enforce zero-tolerance counts + Stage 4 isolation
+    python3 tools/counts.py              # enforce zero-tolerance counts
     python3 tools/counts.py --self-test  # prove every check rejects a planted violation
 """
 
@@ -18,11 +18,7 @@ TRUNC_ALLOW_RE = re.compile(r"#!?\[[^\]]*\ballow\s*\([^)]*\bclippy::cast_possibl
 DROP_IMPL_RE = re.compile(r"\bimpl\b[^{]*\bDrop\b\s+for\b")
 CFG_RE = re.compile(r"\bcfg(?:_attr)?!?\s*\(")
 
-# Stage 4 structural isolation: src/b3_store/ MUST NEVER import crate::git, crate::overlay,
-# or invoke external processes (`std::process::Command`).
-STAGE4_FORBIDDEN_RE = re.compile(r"\b(?:crate::git|crate::overlay|std::process::Command|Command::new)\b")
-
-ZERO_TOLERANCE = ("unsafe_blocks", "debug_asserts", "truncation_allows", "drop_impls", "stage4_legacy_leaks")
+ZERO_TOLERANCE = ("unsafe_blocks", "debug_asserts", "truncation_allows", "drop_impls")
 
 
 def strip_comments_and_strings(text):
@@ -109,11 +105,10 @@ def measure_map(files):
         "debug_asserts": 0,
         "truncation_allows": 0,
         "drop_impls": 0,
-        "stage4_legacy_leaks": 0,
         "shipped_code_lines": 0,
         "cfg_conditions": 0,
     }
-    for rel, text in sorted(files.items()):
+    for _rel, text in sorted(files.items()):
         body = non_test_code(text)
         counts["unsafe_blocks"] += len(UNSAFE_RE.findall(body))
         counts["debug_asserts"] += len(DEBUG_ASSERT_RE.findall(body))
@@ -121,9 +116,6 @@ def measure_map(files):
         counts["drop_impls"] += len(DROP_IMPL_RE.findall(body))
         counts["cfg_conditions"] += len(CFG_RE.findall(body))
         counts["shipped_code_lines"] += sum(1 for ln in body.splitlines() if ln.strip())
-        norm_rel = rel.replace("\\", "/")
-        if norm_rel.startswith("src/b3_store/"):
-            counts["stage4_legacy_leaks"] += len(STAGE4_FORBIDDEN_RE.findall(body))
     return counts
 
 
@@ -138,7 +130,7 @@ def shipped_files():
 
 def self_test():
     clean = "fn ok(x: u32) -> u32 { x + 1 }\n// unsafe {} debug_assert!(false);\n"
-    c = measure_map({"src/b3_store/a.rs": clean})
+    c = measure_map({"src/a.rs": clean})
     for k in ZERO_TOLERANCE:
         if c[k] != 0:
             raise RuntimeError(f"clean snippet tripped {k}: {c}")
@@ -148,7 +140,6 @@ def self_test():
         ("debug_asserts", "src/a.rs", "fn f(x: usize) { debug_assert_eq!(x, 1); }"),
         ("truncation_allows", "src/a.rs", "#[allow(clippy::cast_possible_truncation)]\nfn f(x: usize) -> u8 { x as u8 }"),
         ("drop_impls", "src/a.rs", "struct S; impl Drop for S { fn drop(&mut self) {} }"),
-        ("stage4_legacy_leaks", "src/b3_store/bad.rs", "use crate::git::GitRepo;"),
     ]
     for key, path, snippet in planted:
         got = measure_map({path: snippet})
@@ -158,19 +149,15 @@ def self_test():
 
 
 def main():
-    if sys.argv[1:] == ["--self-test"]:
-        self_test()
-        return 0
-    if sys.argv[1:]:
-        print(__doc__, file=sys.stderr)
-        return 2
     self_test()
+    if "--self-test" in sys.argv[1:]:
+        return 0
     counts = measure_map(shipped_files())
     summary = ", ".join(f"{k}={v}" for k, v in counts.items())
     print(f"Shipped counts: {summary}")
-    bad = [f"{k}={counts[k]}" for k in ZERO_TOLERANCE if counts[k] != 0]
-    if bad:
-        print("FAIL: non-zero forbidden shipped count(s): " + ", ".join(bad), file=sys.stderr)
+    failures = [k for k in ZERO_TOLERANCE if counts[k] != 0]
+    if failures:
+        print(f"FAIL: non-zero counts for {failures}", file=sys.stderr)
         return 1
     return 0
 
