@@ -30,11 +30,13 @@ git bolt enable
 
 Nothing changes in the repository, yet the moment Dana runs `git fetch`, git-bolt automatically checks every commit Maya wrote since Monday — hashing every file, subtree, and parent link with BLAKE3. Sam's plain commits pass silently under the default policy (`bolt.missing = ignore`), so Dana is never blocked by teammates who have not installed git-bolt yet. When Dana pushes her own commits, Maya's next `git fetch` checks Dana's commits automatically too.
 
-Months later — why transparent mode already protects against future compromises:
+Months later — a Tuesday morning bombshell:
 
-Suppose a year from now a Git host or mirror is compromised, or a practical chosen-prefix SHA-1 collision attack becomes cheap enough to rewrite an earlier blob, tree, or commit in the repository. Because Maya and Dana's commits have carried BLAKE3 headers since day one, every tree, file, and ancestor chain leading up to those commits is already bound under 256-bit BLAKE3. Anyone running git-bolt who fetches that history or runs `git bolt fsck` immediately catches the forged file, tree, or parent link — even if the team never turned on strict enforcement yet, and even though Sam never had to install anything.
+On an ordinary Tuesday morning, cryptographers publish a breakthrough paper announcing the first practical collision that slips straight past SHA1DC — Git's collision-detecting SHA-1 defense — without triggering a single alarm. Engineering teams everywhere scramble to answer the same sickening question: did anyone sneak a colliding file or swapped tree into our history over the past year, and how could we even tell now?
 
-Later still — tightening enforcement when the whole team is ready:
+On Maya and Dana's team, nobody has to guess. Because Maya and Dana's commits have carried 256-bit BLAKE3 headers since that first Monday months ago, every file, directory, and ancestor chain anchored by their commits is already bound under BLAKE3. Running `git bolt fsck` (and every `git fetch` Dana and Maya ran along the way) immediately catches any file, tree, or parent commit swapped under a SHA1DC collision — even though the team stayed in transparent default mode the whole time, and even though Sam never had to install a thing.
+
+And when the team decides to close the remaining gap — where an attacker controlling a mirror could strip `bolt-*` headers from brand-new commits — tightening up takes two commands:
 
 ```sh
 git bolt coverage                    # see how many ref tips carry BLAKE3 headers
