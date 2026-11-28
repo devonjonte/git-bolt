@@ -20,7 +20,7 @@ In the Maya, Sam, and Dana workflow from [README.md](README.md):
 - Sam installs nothing and sees zero disruption.
 - Dana installs `git-bolt` later and immediately verifies every commit Maya has already written.
 
-Even while `bolt.missing` stays at its transparent default (`ignore`), every carrying commit Maya and Dana write locks its entire file tree and ancestor history under 256-bit BLAKE3. If an announcement lands on some future Tuesday morning that cryptographers have found a practical collision evading Git's SHA1DC defense — or if a Git host or mirror is compromised later — every file, directory, and ancestor commit already anchored by Maya and Dana's carrying commits is immediately verifiable with `git bolt fsck` and on `git fetch`.
+Even while `bolt.missing` stays at its transparent default (`ignore`), every carrying commit Maya and Dana write locks its entire file tree and ancestor history under 256-bit BLAKE3. If forensic investigators disclose on some future Tuesday morning that SHA1DC-evading collisions have already been exploited in the wild — with nobody knowing how the attackers did it or how long they have had the capability — every file, directory, and ancestor commit already anchored by Maya and Dana's carrying commits is immediately verifiable with `git bolt fsck` and on `git fetch`.
 
 When a team wants stronger guarantees later, the same tool scales up without changing the commit format — strict `bolt.missing` policies, digest-bound or signet-bound identifiers, and eventually migrating to a pure-BLAKE3 store are described in [ADVANCED.md](ADVANCED.md).
 
