@@ -360,7 +360,7 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
     assert!(verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/heads/main".into(), target: RefTarget::Object(base_sha1) }]).is_err());
     run_git_ok(&repo_dir, &home, &["config", "--local", "--unset", "bolt.missing"]);
 
-    // 7. Forged submodule carrying commit MUST NOT be trusted by resolve_local_gitlinks.
+    // 7. Forged submodule carrying commit MUST NOT be accepted by resolve_local_gitlinks.
     let sub_dir = repo_dir.join("submod");
     fs::create_dir_all(&sub_dir).unwrap();
     run_git_ok(&sub_dir, &home, &["init", "-b", "main"]);

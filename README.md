@@ -1,10 +1,13 @@
 # git-bolt
 
-git-bolt adds BLAKE3 hashes to your Git commits so a SHA-1 collision or a tampered mirror cannot quietly swap a file, directory, or parent commit for another.
+git-bolt adds 256-bit BLAKE3 integrity hashes to your stock Git commits today, safely and without friction.
 
-It runs transparently through native Git hooks. You keep typing plain `git`. GitHub, CI runners, and teammates who have not installed git-bolt see ordinary commits and ordinary branch and tag names. Even in this transparent, frictionless default mode, git-bolt already protects your history against future compromises — and every teammate who installs it automatically verifies everyone else's commits on fetch.
+- Adopt it today without disrupting anyone: install once (`git bolt enable`), keep typing plain `git`, and keep using GitHub, CI, and your existing tools. Teammates who never install git-bolt see ordinary commits, ordinary branch and tag names, zero warnings, and zero workflow changes.
+- Strengthen your history immediately against a future SHA1DC break: every commit you create carries BLAKE3 hashes of its files, directories, and parent chain, and every teammate with git-bolt installed verifies those chains automatically on `git fetch` and `git bolt fsck`.
+- Keep stronger options ready whenever you want them: strict missing-header enforcement, digest-bound (`+blake3-<64>`) and signet-bound (`.blincs-<52>`) identifiers, and SHA-1 shutdown are documented separately in [ADVANCED.md](ADVANCED.md) so they stay out of your way until you need them.
+- Upgrade to a faster, SHA-1-free Git whenever your team is ready: because every commit already has a SHA-1-free BLAKE3 identity, a team that someday chooses to drop SHA-1 backwards compatibility can move to a pure-BLAKE3 store for large performance gains on top of git-bolt's security — see the companion benchmark prototype [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3), where `zstd -3` + BLAKE3 runs initial commits 10–24× faster and full `fsck` 6–23× faster than stock Git across `ripgrep`, `git/git`, `cpython`, and `torvalds/linux`.
 
-Status: experimental, version 0.5.0, unsupported. Written mostly by AI agents under the direction of Jason Hadler, with no human security audit yet. Header formats and BLAKE3 context strings may still change before 1.0, which means BLAKE3 commit IDs printed by `git bolt id` today may stop matching in a future release. Do not rely on git-bolt for production repositories or high-stakes assets, and do not record its commit IDs where they must remain stable across upgrades.
+Status: experimental, version 0.5.0, unsupported. Written mostly by AI agents under the direction of Jason Hadler, with no human security audit yet. Header formats and BLAKE3 context strings may still change before 1.0, which means BLAKE3 commit IDs computed today may stop matching in a future release. Do not rely on git-bolt for production repositories or high-stakes assets, and do not record its commit IDs where they must remain stable across upgrades.
 
 ## How it works on a real team: Maya, Sam, and Dana
 
@@ -28,7 +31,7 @@ Wednesday — Dana installs git-bolt:
 git bolt enable
 ```
 
-Nothing changes in the repository, yet the moment Dana runs `git fetch`, git-bolt automatically checks every commit Maya wrote since Monday — hashing every file, subtree, and parent link with BLAKE3. Sam's plain commits pass silently under the default policy (`bolt.missing = ignore`), so Dana is never blocked by teammates who have not installed git-bolt yet. When Dana pushes her own commits, Maya's next `git fetch` checks Dana's commits automatically too.
+Nothing changes in the repository, yet the moment Dana runs `git fetch`, git-bolt automatically checks every commit Maya wrote since Monday — hashing every file, subtree, and parent link with BLAKE3. Sam's plain commits pass silently under the default policy, so Dana is never blocked by teammates who have not installed git-bolt yet. When Dana pushes her own commits, Maya's next `git fetch` checks Dana's commits automatically too.
 
 Months later — a Tuesday morning bombshell:
 
@@ -36,15 +39,7 @@ On an ordinary Tuesday morning, cryptographers publish a breakthrough paper anno
 
 On Maya and Dana's team, nobody has to guess. Because Maya and Dana's commits have carried 256-bit BLAKE3 headers since that first Monday months ago, every file, directory, and ancestor chain anchored by their commits is already bound under BLAKE3. Running `git bolt fsck` (and every `git fetch` Dana and Maya ran along the way) immediately catches any file, tree, or parent commit swapped under a SHA1DC collision — even though the team stayed in transparent default mode the whole time, and even though Sam never had to install a thing.
 
-And when the team decides to close the remaining gap — where an attacker controlling a mirror could strip `bolt-*` headers from brand-new commits — tightening up takes two commands:
-
-```sh
-git bolt coverage                    # see how many ref tips carry BLAKE3 headers
-git bolt policy --missing warn       # warn when incoming remote refs lack headers
-git bolt policy --missing error      # reject incoming remote refs lacking headers
-```
-
-Once every contributor and automation runner on the repository has installed git-bolt (and the team does not create unsigned web commits on GitHub), `bolt.missing = error` closes the remaining gap where an attacker could simply strip `bolt-*` headers from new commits in transit.
+If Maya and Dana later want stricter guarantees — rejecting headerless commits on fetch, pinning commit digests or post-quantum author identities in ref names, or eventually moving off SHA-1 altogether — those optional patterns are covered in [ADVANCED.md](ADVANCED.md).
 
 ## Install
 
@@ -62,20 +57,18 @@ cargo install --path . --locked
 
 Git automatically discovers `git-bolt` on your `PATH` as `git bolt`.
 
-## Commands
+## Everyday commands
 
 ```sh
-git bolt enable [--global | --local]           # install native Git hooks (default: --global)
-git bolt disable [--global | --local]          # remove git-bolt hooks (default: --global)
-git bolt coverage                              # count ref tips carrying BLAKE3 headers
-git bolt policy --missing ignore|warn|error [--global | --local]   # default: --local
-git bolt id [<rev>]                            # print canonical 64-hex BLAKE3 commit ID
-git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]          # verify BLAKE3 chain
-git bolt fsck                                  # verify all refs in the repository
+git bolt enable [--global | --local]    # install native Git hooks (default: --global)
+git bolt disable [--global | --local]   # remove git-bolt hooks (default: --global)
+git bolt fsck                           # verify BLAKE3 chains across all refs in the repo
 git bolt version
 ```
 
-`git bolt enable` adds four `hook.bolt-*` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`). It leaves your existing repository hooks and hook managers (Husky, pre-commit) alone. `git bolt disable` removes those four config entries; headers already written into past commits remain in history.
+`git bolt enable` adds four `hook.bolt-*` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`). It leaves your existing repository hooks and hook managers (Husky, pre-commit) alone. `git bolt disable` removes those four config entries; headers already written into past commits remain harmlessly in history.
+
+Additional commands for strict policies, coverage tracking, and manual digest checks (`coverage`, `policy`, `id`, `check`) are documented in [ADVANCED.md](ADVANCED.md).
 
 ## What it costs and what it doesn't cover
 
@@ -83,23 +76,20 @@ Read these limits before using git-bolt:
 
 - Commit and fetch latency: on Apple Silicon, `git commit` with the hook enabled took about 70 ms instead of 9 ms on a 50-commit source repo (+61 ms), and 118 ms instead of 10 ms on a 64 MiB repo (+108 ms), because git-bolt hashes the committed tree in memory without relying on an unverified on-disk digest cache. Fetching one new carrying commit added about 24 ms.
 - Changed commit hash after `git commit`: `git commit` prints its summary line (with the original SHA-1 hash) before running `post-commit`. The hook then writes the carrying commit and moves `HEAD` to it. Any script that parses the hash printed by `git commit` sees the pre-hook SHA-1; `git rev-parse HEAD` immediately afterward gives the final commit.
-- Operations without hooks: `git bolt enable` hooks `post-commit`, `post-merge` (for non-fast-forward local merges), and `post-rewrite` (amend and rebase). Commands that do not fire those hooks, such as `git cherry-pick`, produce plain commits without headers.
-- Signed commits and annotated tags: commits that already carry a GPG, SSH, or X.509 signature (`gpgsig`) are left untouched so git-bolt does not invalidate the existing signature. Teams that sign every commit get no `bolt-*` header coverage. Annotated tags cannot carry custom headers (Git's `fsck` rejects them); under `--missing error`, git-bolt peels each incoming tag to its target commit and checks whether that commit carries headers.
-- Commits created on GitHub: pull-request merges, squash merges, web edits, and bot commits carry no headers. Under `--missing error`, fetching them fails.
-- Stripped headers under `ignore` and `warn`: transparent mode catches tampering against any commit that retains its `bolt-*` headers, including historical commits already anchored by later carrying commits. However, until you set `bolt.missing = error`, an attacker who controls a mirror can still strip `bolt-*` headers off a branch tip and serve a headerless commit instead.
+- Operations without hooks: `git bolt enable` hooks `post-commit`, `post-merge` (for non-fast-forward, non-squash local merges), and `post-rewrite` (amend and rebase). Commands that do not fire those hooks, such as `git cherry-pick`, produce plain commits without headers.
+- Signed commits and annotated tags: commits that already carry a GPG, SSH, or X.509 signature (`gpgsig` / `gpgsig-sha256`) are left untouched so git-bolt does not invalidate the existing signature. Teams that sign every commit get no `bolt-*` header coverage. Annotated tags cannot carry custom headers (Git's `fsck` rejects them); git-bolt peels each tag to its target commit and verifies that commit.
+- Commits created on GitHub: pull-request merges, squash merges, web edits, and bot commits carry no headers. They pass silently in default mode and fail only if you opt into `bolt.missing = error`.
+- Stripped headers in default mode: transparent mode catches tampering against any commit that retains its `bolt-*` headers, including historical commits already anchored by later carrying commits. However, until you opt into `bolt.missing = error` ([ADVANCED.md](ADVANCED.md)), an attacker who controls a mirror can still strip `bolt-*` headers off a branch tip and serve a headerless commit instead.
 - Client-side verification only: checks run only on machines with git-bolt installed. GitHub and other Git hosts check nothing.
 - Unmigrated submodules: if a submodule is not checked out locally at commit time, its tree entry embeds its 20-byte SHA-1 commit ID, so a SHA-1 collision inside that submodule is not detected.
 
-## Optional: digest-pinned branch and tag names
-
-If you want a branch or tag name itself to pin a specific 64-hex BLAKE3 commit ID (for instance, in a release pipeline or CI script), append `+blake3-<64-lowercase-hex>` to the ref name (such as `refs/tags/v1.0+blake3-<64-hex>`). The `reference-transaction` hook and `git bolt check` recognize this suffix and refuse any update where the target commit's BLAKE3 ID does not match the pin. Ordinary ref names work without it.
-
 ## Documentation
 
+- [ADVANCED.md](ADVANCED.md) — optional stronger patterns: `bolt.missing` enforcement, digest-bound (`+blake3-`) and signet-bound (`.blincs-`) identifiers, manual checks, and moving to a pure-BLAKE3 store.
 - [DESIGN.md](DESIGN.md) — problem statement, why transparent adoption matters, why BLAKE3 instead of Git's SHA-256 mode, and the SHA-1-free canonical object model.
 - [SPEC.md](SPEC.md) — normative byte formats, context strings, commit headers, and verification rules.
 - [SECURITY.md](SECURITY.md) — threat model, what git-bolt stops, what it does not stop, and vulnerability reporting.
-- [QUALITY.md](QUALITY.md) — dependencies, compiler and script checks, planted-fault controls, and what is not yet done.
+- [QUALITY.md](QUALITY.md) — dependencies, compiler and script checks, causal testing, planted-fault controls, and what is not yet done.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — prerequisites, development workflow, and required checks.
 
 ## License

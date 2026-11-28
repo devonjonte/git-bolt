@@ -1,0 +1,79 @@
+# Advanced use patterns
+
+> Status: experimental, unsupported, pre-1.0. See [README.md](README.md) for status, caveats, and stability warnings.
+
+You do not need anything on this page to get immediate value from `git-bolt`. Default transparent mode (`git bolt enable`) already anchors every carrying commit and its ancestry under 256-bit BLAKE3 with zero workflow changes.
+
+When a team wants stronger guarantees later — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same commit headers without changing the format.
+
+## 1. Measuring coverage and enforcing `bolt-*` headers
+
+In default mode (`bolt.missing = ignore`), commits without `bolt-*` headers pass silently so teammates without git-bolt are never blocked. The remaining gap in that mode is that an attacker controlling a Git mirror could strip `bolt-*` headers from a newly pushed branch tip and serve a plain commit instead.
+
+Once contributors and automation on a repository have installed git-bolt, you can close that gap in two steps:
+
+```sh
+git bolt coverage                    # count ref tips carrying BLAKE3 headers
+git bolt policy --missing warn       # warn on incoming remote/tag refs lacking headers
+git bolt policy --missing error      # reject incoming remote/tag refs lacking headers
+```
+
+`git bolt policy` writes `bolt.missing` to repository config by default (`--local`), or pass `--global`.
+
+Limits to keep in mind before enabling `bolt.missing = error`:
+
+- Pull-request merges, squash merges, web edits, and bot commits created on GitHub carry no `bolt-*` headers and will be rejected on fetch.
+- Commits already carrying `gpgsig` or `gpgsig-sha256` headers are left untouched by git-bolt hooks and will also be rejected under `bolt.missing = error`.
+- Annotated tags cannot carry custom headers; under `bolt.missing = error`, git-bolt peels each incoming tag to its target commit and requires that commit to carry verified `bolt-*` headers.
+
+## 2. Manual digest lookup and verification
+
+You can compute a commit's canonical 64-hex BLAKE3 ID and verify any revision against an expected digest or without shallow grafts:
+
+```sh
+git bolt id [<rev>]                                        # print canonical 64-hex BLAKE3 commit ID
+git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]  # verify BLAKE3 chain (optional pin / full history)
+```
+
+`--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
+
+## 3. Bound identifiers
+
+Ordinary branch and tag names (`main`, `v1.0.0`) remain untouched by default. When a workflow needs an identifier itself to carry a cryptographic binding — for example in a release pipeline, dependency pin, or CI script — two complementary bound-identifier patterns are available.
+
+### Digest-bound ref names (`+blake3-<64-hex>`)
+
+Appending `+blake3-<64-lowercase-hex>` to any branch or tag name (such as `refs/tags/v1.0+blake3-<64-hex>`) pins that ref directly to a specific canonical BLAKE3 commit ID:
+
+- On `git fetch` (`reference-transaction`), `git bolt check`, and `git bolt fsck`, git-bolt extracts the 64-hex pin and rejects any update where the target commit's verified BLAKE3 ID does not match — regardless of `bolt.missing`.
+- When applied to an annotated tag ref, the pin binds the peeled target commit's BLAKE3 ID.
+- If multiple `+blake3-` tokens appear in the same ref name and disagree, or if `--expect` disagrees with a refname pin, git-bolt fails closed.
+- See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) for exact parsing rules.
+
+### Signet-bound identifiers (`.blincs-<52>` / `git-signet`)
+
+BLAKE3 proves that nobody substituted a different file, directory, or parent commit under an ID, but it does not prove *who* authored a commit.
+
+For post-quantum hash-based author authentication alongside BLAKE3 integrity, the companion tool [git-signet](https://github.com/jasonhadler25/git-signet) uses `BLINCS-48-X` signet identities (`.blincs-<52>`) that bind refs or repositories to an author's signing identity without relying on SHA-1 or classical elliptic curves.
+
+`git-bolt` and `git-signet` compose cleanly:
+
+- `git-bolt` leaves foreign `signet-*` headers intact when inserting `bolt-*` headers into raw commits.
+- `git-bolt` excludes `signet-tree` and `signet-parent` headers from its canonical commit bytes ([SPEC.md §2.3](SPEC.md#23-commit-canonicalcommit-and-b3_commit)), so a commit's BLAKE3 ID is invariant to whether `signet-*` headers are present.
+
+## 4. Dropping SHA-1 backwards compatibility for speed (`git-bolt-b3`)
+
+As long as a team needs stock Git, GitHub, and existing IDEs to read a repository directly, SHA-1 remains underneath and `git-bolt` runs as an overlay on top.
+
+Because `git-bolt`'s canonical object model is already SHA-1-free, a team that someday decides to drop SHA-1 backwards compatibility can move to a pure-BLAKE3 repository format — keeping the exact same BLAKE3 integrity model while replacing Git's single-threaded SHA1DC + zlib storage path with multithreaded BLAKE3 + `zstd`.
+
+That pure-BLAKE3 storage engine lives in a separate experimental repository so `git-bolt` users depend on minimal code:
+
+- Companion repository: [jasonhadler25/git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)
+
+In measured Apple Silicon benchmarks against stock Git (`git 2.56.1`) across four real repositories (`BurntSushi/ripgrep`, `git/git`, `python/cpython`, and `torvalds/linux`), `git-bolt-b3` with default `zstd -3` compression ran:
+
+- `init + add + commit`: **10.1× to 24.5× faster** (`torvalds/linux` HEAD: `43.89 s` → `1.79 s`, with `.git` `318 MiB` vs Git's `587 MiB`).
+- `fsck --full`: **6.4× to 23.4× faster** (`torvalds/linux` HEAD: `7.55 s` → `322 ms`).
+
+Important caveats (see `git-bolt-b3` for full tables and reproduction scripts): `git-bolt-b3` is an early storage prototype — it is not a drop-in C-Git replacement yet (it lacks `merge`, `branch`, `diff`, `.gitignore`, pack delta compression for deep histories, and SSH/HTTPS network remotes, its `status` walk is still slower than stock Git on large trees, and stock Git/GitHub cannot read pure-BLAKE3 repositories).

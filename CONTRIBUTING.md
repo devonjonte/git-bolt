@@ -11,7 +11,7 @@
 
 ## How to propose a change
 
-Open an issue or pull request describing the problem and the proposed change. Reviews are performed by Jason Hadler and may include automated or AI-assisted review passes.
+Open an issue or pull request describing the problem and the proposed change. Reviews are performed by Jason Hadler and may include automated or cross-family AI review passes.
 
 Contributions are accepted under the repository's four-license choice ([MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt)).
 
@@ -22,6 +22,7 @@ Run the full check script before opening a pull request:
 ```sh
 python3 tools/land.py --skip-clean-check   # while iterating on uncommitted work
 python3 tools/land.py                      # on a clean committed tree before landing
+python3 tools/causal_check.py --base main  # verify RED->GREEN causal witness for your change
 ```
 
 `tools/land.py` is check-only (it does not modify branches or push). It runs every required gate in order:
@@ -34,10 +35,20 @@ python3 tools/land.py                      # on a clean committed tree before la
 6. `cargo nextest run --locked`
 7. `cargo test --doc --locked`
 8. `python3 tools/controls.py` (verifies all 6 planted-fault controls fail the test suite)
+9. `python3 tools/test_causal_check.py` (verifies all 6 planted-fault self-tests for `tools/causal_check.py`)
+
+## Causal testing and commit trailers
+
+For bug fixes and behavior changes, write your regression test against the existing public API so `tools/causal_check.py` can prove that the new test fails at runtime on `BASE` and passes on `HEAD`. Add a `Causal-Mode:` trailer to your commit message when the change is not a standard bug fix:
+
+- `Causal-Mode: fix` (default) — test must fail at runtime on `BASE` and pass on `HEAD`
+- `Causal-Mode: api` — new public API where `BASE + test_diff` legitimately fails to compile
+- `Causal-Mode: perf` — performance change with no semantic failure expected on `BASE`
+- `Causal-Mode: refactor` — pure refactoring or docs/tooling change with unchanged behavior
 
 ## Rules to keep in mind
 
-- Keep `git-bolt` small and focused on the stock-Git overlay. Prototype BLAKE3-only storage work belongs in its own repository so `git-bolt` users depend on minimal code.
+- Keep `git-bolt` small and focused on the stock-Git overlay. Pure-BLAKE3 storage work belongs in [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3) so `git-bolt` users depend on minimal code.
 - Run integration tests via `cargo nextest run --locked`, not plain `cargo test`. A test named `aaa_require_nextest` runs first and fails under plain `cargo test` so you notice immediately; `nextest` isolates each test in its own process, which keeps environment variables and temporary repositories from interfering across tests. `cargo test --doc --locked` is allowed because `nextest` does not run doctests.
 - Add a planted-fault control in `tools/controls.py` whenever you add a new verification check, proving that removing the check makes at least one test fail.
 - Keep `Cargo.toml` minimal. Avoid adding runtime dependencies without a clear, compelling reason.
