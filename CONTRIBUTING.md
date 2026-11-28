@@ -1,16 +1,44 @@
-# Contributing to `git-bolt`
+# Contributing
 
-## Running the full landing gate
+> Status: experimental, unsupported, pre-1.0. See [README.md](README.md).
+
+## Prerequisites
+
+- Rust stable toolchain (edition 2024) with `rustfmt` and `clippy`
+- `cargo-nextest`
+- Git 2.56 or newer (required for native config hooks tested by the overlay integration tests)
+- Python 3
+
+## How to propose a change
+
+Open an issue or pull request describing the problem, the proposed change, and which mode (overlay, conversion, or BLAKE3-only) it affects. Reviews are performed by Jason Hadler and may include automated or AI-assisted review passes.
+
+Contributions are accepted under the repository's four-license choice ([MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt)).
+
+## Required checks
+
+Run the full check script before opening a pull request:
 
 ```sh
-cargo fmt -- --check
-python3 tools/counts.py
-cargo clippy --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
-cargo nextest run --locked
-cargo test --doc --locked
-python3 tools/controls.py
-python3 tools/land.py
+python3 tools/land.py --skip-clean-check   # while iterating on uncommitted work
+python3 tools/land.py                      # on a clean committed tree before landing
 ```
 
-All tests run under `cargo-nextest` (plain `cargo test` fails on the `aaa_require_nextest` sentinel). Keep `src/b3_store/` strictly free of `crate::git`, `crate::overlay`, and external process invocations (`tools/counts.py` enforces this automatically).
+`tools/land.py` is check-only (it does not modify branches or push). It runs every required gate in order:
+
+1. `cargo fetch --locked`
+2. `cargo fmt -- --check`
+3. `python3 tools/counts.py` (enforces zero `unsafe`, `debug_assert!`, truncation lint overrides, `Drop` impls, and BLAKE3-only isolation)
+4. `cargo clippy --all-targets --locked -- -D warnings`
+5. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
+6. `cargo nextest run --locked`
+7. `cargo test --doc --locked`
+8. `python3 tools/controls.py` (verifies all 12 planted-fault controls fail the test suite)
+
+## Rules to keep in mind
+
+- Keep `src/b3_store/` completely independent of Git and SHA-1. The converted repository engine must never depend on stock `git` or SHA-1 code, so `tools/counts.py` rejects any reference to `crate::git`, `crate::overlay`, or `std::process::Command` under `src/b3_store/`.
+- Run integration tests via `cargo nextest run --locked`, not plain `cargo test`. A test named `aaa_require_nextest` runs first and fails under plain `cargo test` so you notice immediately; `nextest` isolates each test in its own process, which keeps environment variables and temporary repositories from interfering across tests. `cargo test --doc --locked` is allowed because `nextest` does not run doctests.
+- Add a planted-fault control in `tools/controls.py` whenever you add a new verification check, proving that removing the check makes at least one test fail.
+- Keep `Cargo.toml` minimal. Avoid adding runtime dependencies without a clear, compelling reason.
+- Match the documentation style in `README.md` and `QUALITY.md`: state what a change does, what it costs, and what remains outside its guarantees.

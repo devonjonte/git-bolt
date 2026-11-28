@@ -1,134 +1,176 @@
-# `git-bolt` (`bolt`)
+# git-bolt
 
-> **Pre-1.0 — Experimental & Unsupported.** `git-bolt` (`v0.5.0`) is under active development; wire formats, storage layouts, context strings, and CLI flags may still change incompatibly before 1.0. Written primarily by an AI assistant at the direction of this repository's owner; **no independent human cryptographic audit has been performed**. Do not rely on `git-bolt` to protect production repositories or high-stakes assets yet.
+git-bolt adds BLAKE3 hashes to Git commits so a SHA-1 collision or a tampered mirror cannot quietly swap a file, directory, or parent commit for another.
 
-**Install once, keep typing plain `git` with your exact normal repo, branch, and tag names — get invisible BLAKE3 protection today, and flip one switch when your team is ready to drop SHA-1 for a faster, simpler, pure-BLAKE3 Git.**
+It works in two modes:
 
-`git-bolt` depends on **one** runtime crate: [`blake3-servil-core`](https://github.com/servil-software-factory/BLAKE3) (`=0.11.0`, strictly single-threaded, zero background threads). It is `#![forbid(unsafe_code)]`, has zero explicit `Drop` implementations, zero `debug_assert!`s, and zero signature-library dependencies.
+1. Overlay mode (hooks on stock Git). You keep running plain `git`. GitHub and teammates who have not installed git-bolt see ordinary commits and ordinary branch and tag names. Every teammate who does install git-bolt adds BLAKE3 headers to their new commits and verifies incoming commits on fetch.
+2. BLAKE3-only mode (a converted repository operated with the `bolt` command). Once a team is ready to leave SHA-1 behind, `git bolt upgrade --b3-only` converts the repository into a BLAKE3-only store that runs no SHA-1 code and ran 1.5–18× faster than stock Git in our local measurements. The conversion is one-way, and today it leaves the Git ecosystem behind: stock `git`, GitHub, IDEs, and Git libraries refuse to open a converted repository, and `bolt` currently syncs only with other local directories.
 
----
+Status: experimental, version 0.5.0, unsupported. Written mostly by AI agents under the direction of Jason Hadler, with no human security audit yet. On-disk formats and BLAKE3 context strings may still change before 1.0, which means BLAKE3 commit IDs printed by `git bolt id` today may stop matching in a future release. Do not rely on git-bolt for production repositories or high-stakes assets, and do not record its commit IDs where they must remain stable across upgrades.
 
-## The Simple Story: Total Victory Without Changing How You Work
+## Install
 
-Maya and Sam work on an ordinary Git repository (`acme/app`, branch `main`, tags `v1.0.0`, `v2.0.0`). Neither of them wants weird branch names, weird tag names, new key management, or broken teammates. Here is their entire journey from legacy SHA-1 Git to pure-BLAKE3 Git:
+Prerequisites:
 
-### Stage 1 — Invisible (Day 1, Zero Friction)
-Maya installs `git-bolt` and runs one command:
+- Rust stable toolchain (edition 2024)
+- Git 2.56 or newer (for native config hooks in overlay mode; `bolt` in BLAKE3-only mode does not call `git`)
+- Platforms tested: macOS (Apple Silicon) and Linux (`x86_64`). Windows is untested.
+
+Build and install from a local checkout:
+
+```sh
+cargo install --path . --locked
+```
+
+This installs the `git-bolt` binary (which Git discovers automatically as `git bolt`). To use the shorter `bolt` name in BLAKE3-only repositories, symlink `bolt` to `git-bolt` on your `PATH`:
+
+```sh
+ln -sf "$(which git-bolt)" "$(dirname "$(which git-bolt)")/bolt"
+```
+
+## Using git-bolt on a team
+
+### 1. Start in overlay mode (no disruption to teammates)
+
+Install hooks globally (the default when neither `--global` nor `--local` is passed):
 
 ```sh
 git bolt enable
 ```
 
-She keeps typing plain `git commit`, `git push`, `git pull`, `git merge`, and `git tag v1.0.0`.
-- Nothing visible changes on GitHub, in `git log`, in branch/tag lists, or in `core.hooksPath`.
-- Teammates who have not installed `git-bolt` notice **nothing** (zero negative externality).
-- Behind the scenes, each commit Maya creates carries hidden `bolt-tree` and `bolt-parent` BLAKE3 headers (stored in standard Git commit headers that stock Git transfers and ignores; commits already carrying GPG/SSH signatures are left untouched).
-- When Sam also runs `git bolt enable`, Maya and Sam immediately generate a **positive network externality** for each other: every `git fetch` / `git pull` / `git bolt fsck` silently verifies each other's trees and commit chains with BLAKE3, catching SHA-1 collision swaps and mirror tampering automatically.
+This adds four `hook.bolt-*` entries to your Git configuration (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`). It leaves your existing repository hooks and hook managers (Husky, pre-commit) untouched.
 
-### Stage 2 — Visible Coverage & CI Checks (Still 100% Normal Git)
-As more teammates adopt `git-bolt`, the team adds `git bolt fsck` to CI and checks adoption progress with:
+Keep working with plain `git add`, `git commit`, `git merge`, `git push`, and `git pull`. When you create an unsigned commit, git-bolt appends `bolt-tree` and `bolt-parent` headers containing BLAKE3 hashes computed over a SHA-1-free canonical form of the commit and its tree. Stock Git preserves and ignores these extra headers (they are visible in `git cat-file -p` or `git log --format=raw`).
+
+Whenever you fetch, git-bolt checks every incoming commit that carries `bolt-*` headers and refuses the fetch if any file, directory, or ancestor disagrees with its BLAKE3 hash. Commits from teammates who have not installed git-bolt pass silently under the default policy (`bolt.missing = ignore`). Each teammate who installs git-bolt begins checking everyone else's commits.
+
+To stop using overlay mode at any time:
+
+```sh
+git bolt disable        # removes global hook.bolt-* config entries
+git bolt disable --local
+```
+
+Disabling the hooks stops adding headers to future commits; headers already written into past commits remain in history.
+
+### 2. Track coverage and tighten enforcement
+
+Check how many ref tips in a repository carry BLAKE3 headers:
 
 ```sh
 git bolt coverage
-git bolt policy --missing warn --local
 ```
 
-Still zero workflow changes, zero renamed branches, zero renamed tags.
-
-### Stage 3 — Required-or-Error-Out (Proving Readiness)
-Once `git bolt coverage` shows every active contributor and CI runner is emitting BLAKE3 headers, the team flips enforcement on:
+When you want visibility on commits arriving without headers, switch the local repository policy to `warn`:
 
 ```sh
-git bolt policy --missing error --local
+git bolt policy --missing warn
 ```
 
-Now any incoming remote commit or tag lacking verified BLAKE3 headers fails closed. Every active developer and CI pipeline is proven ready before breaking backwards compatibility with stock SHA-1 Git.
-
-### Stage 4 — `b3-only` Mode (Drop SHA-1, Get Faster & Simpler!)
-When the team is ready to break backwards compatibility with legacy SHA-1 Git for **maximum speed, security, and simplicity**, they run:
+Once every person and automation system that pushes to the repository runs git-bolt (and you do not create commits on GitHub's web interface), you can require verified headers on all incoming remote branches and tags:
 
 ```sh
-git bolt upgrade --b3-only --dry-run    # verifies 100% of history + prints deterministic Manifest Digest
-git bolt upgrade --b3-only              # deterministic one-way cutover to pure BLAKE3
+git bolt policy --missing error
 ```
 
-What happens the moment Stage 4 activates:
-- **Zero live SHA-1 / SHA1DC:** All daily operations (`status`, `add`, `commit`, `tag`, `log`, `checkout`, `clone`, `fetch`, `push`, `fsck`, `inspect`, `audit-log`, `quarantine`, `repair`) run inside `src/b3_store/`, which contains **zero** SHA-1 code and never invokes stock `git`.
-- **Fail-closed safety against legacy Git:** `.git/config` sets `extensions.objectFormat = blake3`, so legacy stock `git` immediately refuses to open or corrupt the repository.
-- **Exact continuity:** Every commit's 64-hex BLAKE3 ID (`git bolt id`) is **bit-for-bit identical** before and after cutover. Old 40-hex SHA-1 commit mentions in commit messages or bug trackers still resolve instantaneously via `bolt inspect <old-sha1>` using a static read-only `legacy-sha1.map` (pure binary search, zero SHA-1 hashing).
-- **Tamper-evident forensics & surgical recovery:** Every `B3Pack` is authenticated by a **64 KiB BLAKE3 chunk Merkle tree**, and every ref move is recorded in a BLAKE3 hash-chained `audit.log`. If a single bit flips on disk or in transit, `bolt fsck` pinpoints the **exact corrupted 64 KiB chunk and object OID**, `bolt quarantine` preserves forensic evidence (and can roll back a ref from `audit.log`), and `bolt repair --from <clean-mirror>` surgically recovers only the missing/damaged objects by verified BLAKE3 ID.
+Under `--missing error`, fetching a remote branch whose tip lacks verified `bolt-*` headers — or a tag pointing to such a commit — fails before updating any ref.
 
-And nobody on the team **ever** had to change a single repository URL, branch name, or tag name.
+You can also inspect or audit any revision manually:
 
----
+```sh
+git bolt id HEAD                           # print canonical 64-hex BLAKE3 commit ID
+git bolt check origin/main --no-shallow    # verify chain without accepting shallow grafts
+git bolt fsck                              # verify all refs in the repository
+```
 
-## Measured Stage 4 (`b3-only`) Speed vs. Stock Git (`SHA1DC`)
+### 3. Convert to a BLAKE3-only repository
 
-Measured on an Apple M6 (macOS arm64, stock `/opt/homebrew/bin/git` with `SHA1DC` + zlib vs. `git-bolt 0.5.0` Stage 4 `b3-only` with strictly single-threaded `blake3-servil-core = "=0.11.0"`, median wall time across repeated runs):
+Preview the conversion without modifying the repository:
 
-| Workload / Operation | Stock Git (`SHA1DC`) | `git-bolt` Stage 4 (`b3-only`) | Speedup |
-|---|---:|---:|---:|
-| Real `signet` repo (`846` objects) — `fsck --full` | `30.68 ms` | **`8.98 ms`** | **`3.42×`** |
-| Real `signet` repo — `clone` (`file://` wire transport) | `40.38 ms` | **`19.91 ms`** | **`2.03×`** |
-| Real `signet` repo — `log -n 40` / `log -n 300` | `3.90 / 4.38 ms` | **`1.98 / 2.67 ms`** | **`1.97× / 1.64×`** |
-| Real `signet` repo — `add + commit` (`4 KiB` edit) | `13.01 ms` | **`5.00 ms`** | **`2.60×`** |
-| `64 MiB` mixed repo (`1,032` files) — `init + add + commit` | `1,225.46 ms` | **`79.13 ms`** | **`15.49×`** |
-| `64 MiB` mixed repo — `fsck --full` | `193.66 ms` | **`31.77 ms`** | **`6.09×`** |
-| `16 MiB` random blob — `add + commit` | `275.42 ms` | **`18.71 ms`** | **`14.72×`** |
-| `128 MiB` binary assets — `init + add + commit` | `1,886.94 ms` (`68 MB/s`) | **`103.47 ms`** (**`1,237 MB/s`**) | **`18.24×`** |
-| `128 MiB` binary assets — `fsck --full` | `367.06 ms` (`349 MB/s`) | **`57.59 ms`** (**`2,223 MB/s`**) | **`6.37×`** |
-| `128 MiB` binary assets — `clone` (`file://` wire) | `444.46 ms` (`288 MB/s`) | **`159.82 ms`** (**`801 MB/s`**) | **`2.78×`** |
+```sh
+git bolt upgrade --b3-only --dry-run
+```
 
-Full methodology, disk-size trade-offs (`CODEC_RAW = 0` vs. zlib), Stage 1 overlay cost, and reproduction script (`python3 tools/bench.py`) are in [`BENCHMARKS.md`](BENCHMARKS.md).
+This verifies the existing history and prints a deterministic 64-hex manifest digest. Two teammates who run the dry run on the same history will see the same digest.
 
----
+Run the conversion into a new directory (leaving the original Git repository untouched) or in place:
 
-## Command Reference
+```sh
+git bolt upgrade --b3-only --out ../my-repo-b3   # safer: keeps original Git repo intact
+git bolt upgrade --b3-only                       # in place: archives old SHA-1 files in .git/bolt/legacy-sha1-archive/
+```
 
-### Stages 1–3 (Stock Git Overlay)
-- `git bolt enable [--global | --local]` — install Git 2.56+ native `[hook]` entries (`hook.bolt-*`; `core.hooksPath` untouched).
-- `git bolt disable [--global | --local]` — remove `git-bolt` hooks.
-- `git bolt coverage` — show how many refs carry BLAKE3 headers and list plain tips.
-- `git bolt policy --missing ignore|warn|error [--global | --local]` — set Stage 1 / Stage 2 / Stage 3 missing-header enforcement.
-- `git bolt id [<rev>]` — print a commit's canonical 64-hex BLAKE3 ID (identical across Stages 1–4).
-- `git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]` — verify BLAKE3 commit/tree chain.
-- `git bolt fsck` — verify all refs (works in both Stages 1–3 and Stage 4).
+Every commit keeps the exact same 64-hex BLAKE3 ID it had in overlay mode. Historical 40-hex SHA-1 commit IDs remain resolvable via `bolt inspect <40-hex-sha1>` through a static lookup table generated during conversion, with no SHA-1 code left in the repository engine.
 
-### Stage 3 → Stage 4 Cutover
-- `git bolt upgrade --b3-only --dry-run` — verify 100% of reachable history and print the deterministic 64-hex Cutover Manifest Digest without modifying disk.
-- `git bolt upgrade --b3-only [--out <dir>]` — perform deterministic one-way cutover (in-place or into `<dir>`) and run full Stage 4 `fsck`.
+In-place conversion writes `extensions.objectFormat = blake3` into `.git/config`, so stock `git` immediately refuses to open the directory rather than reading or overwriting it. There is no `downgrade` command; if you convert in place and later need the pre-conversion Git state, `.git/bolt/legacy-sha1-archive/` holds the original `.git/{objects,index,packed-refs,refs}` snapshot taken at cutover.
 
-### Stage 4 (`b3-only` Native Engine — Zero SHA-1)
-- `bolt init [<dir>]`, `bolt status`, `bolt add <path>...`, `bolt commit -m <msg>`, `bolt tag <name> [<rev>] [-m <msg>]`, `bolt log [<rev>] [-n <count>]`, `bolt checkout <rev>`
-- `bolt clone <src-dir> <dst-dir>`, `bolt fetch <remote-dir>`, `bolt push <remote-dir> <ref>` (chunk-verified `b3-wire` v1)
-- `bolt inspect <rev|b3|legacy-sha1>` — inspect object metadata, detached witnesses, and legacy SHA-1 mappings
-- `bolt audit-log` — verify and display the BLAKE3 hash-chained ref-transaction log
-- `bolt fsck` — full chunk + object + graph + index + legacy-map + audit-log check with exact 64 KiB chunk fault pinpointing
-- `bolt quarantine [--rollback <ref>]` — isolate corrupted packs into `.git/bolt/quarantine/` (preserving evidence) and optionally roll back a ref from `audit.log`
-- `bolt repair --from <mirror-dir>` — quarantine damaged packs and surgically recover missing/corrupted objects from a clean mirror by verified BLAKE3 ID
+In a converted repository, use `bolt`:
 
----
+```sh
+bolt status
+bolt add src/main.rs
+bolt commit -m "Refactor parser"
+bolt tag v1.0 -m "Release 1.0"
+bolt log -n 20
+bolt checkout HEAD
+bolt clone ../my-repo-b3 ../my-clone
+bolt fetch ../my-repo-b3
+bolt push ../my-repo-b3 main
+bolt fsck                                  # verifies every 64 KiB chunk, object, ref, index, and log
+bolt inspect <ref|64-hex-b3|40-hex-sha1>
+bolt audit-log                             # verifies hash-chained local ref history
+bolt quarantine --rollback main            # isolates damaged packs; rolls back ref using audit.log
+bolt repair --from ../clean-mirror         # replaces missing or damaged objects from a clean mirror
+```
+
+## What it costs and what it doesn't cover
+
+Read these limits before trying git-bolt:
+
+- Overlay commit latency: in our measurements on Apple Silicon, `git commit` with the hook enabled took 70 ms instead of 9 ms on a 50-commit source repository (+61 ms), and 118 ms instead of 10 ms on a 64 MiB repository (+108 ms), because the hook re-hashes the committed tree in memory without an on-disk cache. Fetching one new commit added 24 ms.
+- Changed commit hash after `git commit`: `git commit` prints its summary line (with the original SHA-1 hash) before running `post-commit`. The hook then writes a new commit carrying the `bolt-*` headers and moves `HEAD` to it. Any script that parses the hash printed by `git commit` gets the pre-hook commit; `git rev-parse HEAD` immediately afterward gives the final commit.
+- Operations without hooks: `git bolt enable` hooks `post-commit`, `post-merge` (for non-fast-forward local merges), and `post-rewrite` (amend and rebase). Commands that do not fire those hooks, such as `git cherry-pick`, produce plain commits without headers.
+- Signed commits and annotated tags: commits that already carry a GPG, SSH, or X.509 signature (`gpgsig`) are left untouched so git-bolt does not invalidate the existing signature. Teams that sign every commit get no header protection in overlay mode. Annotated tags cannot carry custom headers (Git's `fsck` rejects them); under `--missing error`, git-bolt checks whether the commit a tag points to carries headers.
+- Commits created on GitHub: pull-request merges, squash merges, web edits, and bot commits carry no headers. Under `--missing error`, fetching them fails.
+- Stripped headers under `ignore` and `warn`: until you set `bolt.missing = error`, an attacker who controls a mirror can serve commits with `bolt-*` headers removed and pass the hook.
+- Client-side verification only: checks run only on machines with git-bolt installed. GitHub and other Git hosts check nothing.
+- Unmigrated submodules: if a submodule is not checked out locally at commit time (or has not been migrated), its tree entry records its legacy SHA-1 commit ID, so a SHA-1 collision inside that submodule is not detected.
+- BLAKE3-only mode is an early prototype, not a full Git replacement: there is no `merge`, `branch`, `diff`, `rebase`, `.gitignore`, or network transport (SSH/HTTPS) yet. `clone`, `fetch`, and `push` operate on local directories only, and `push` overwrites the destination ref without a fast-forward check. Existing GPG/SSH signatures are copied into detached files during conversion, but nothing verifies them, and new commits in a converted repository cannot be signed yet.
+- Disk space in BLAKE3-only mode: objects are currently stored uncompressed without delta compression. On our 50-commit source-code benchmark, `.git` grew from 0.08 MiB (stock Git) to 0.36 MiB (4.5× larger). On incompressible binary data, sizes are essentially identical.
+
+## Benchmark summary
+
+Measured on Apple M6 (macOS arm64, `git 2.56.1` vs. `git-bolt 0.5.0` in BLAKE3-only mode; medians across interleaved warm-cache runs; reproduce with `python3 tools/bench.py`). To separate hashing speed from Git's zlib compression, we also measured stock Git with `core.compression=0` and `pack.compression=0`.
+
+| Workload and operation | Stock Git | Stock Git (no zlib) | `bolt` (BLAKE3-only) | vs. Git | vs. no-zlib Git |
+|---|---:|---:|---:|---:|---:|
+| Small source repo (50 commits) — `status` | 3.98 ms | 4.10 ms | 2.01 ms | 1.98× | 2.04× |
+| Small source repo — `fsck --full` | 14.17 ms | 13.81 ms | 4.30 ms | 3.30× | 3.21× |
+| Small source repo — `clone` (`file://`) | 26.04 ms | 26.77 ms | 7.70 ms | 3.38× | 3.48× |
+| 64 MiB mixed repo (1,032 files) — `init+add+commit` | 1,220.83 ms | 512.55 ms | 71.87 ms | 16.99× | 7.13× |
+| 64 MiB mixed repo — `status` (clean, 1,032 files) | 4.67 ms | 4.76 ms | 5.03 ms | 0.93× | 0.95× |
+| 64 MiB mixed repo — `fsck --full` | 192.43 ms | 192.23 ms | 31.88 ms | 6.04× | 6.03× |
+| 128 MiB binary assets — `init+add+commit` | 1,891.18 ms | 460.85 ms | 103.32 ms | 18.30× | 4.46× |
+| 128 MiB binary assets — `fsck --full` | 367.77 ms | 367.43 ms | 57.80 ms | 6.36× | 6.36× |
+| 128 MiB binary assets — `clone` (`file://`) | 446.01 ms | 443.24 ms | 159.46 ms | 2.80× | 2.78× |
+| 300-commit history — `log -n 300` | 4.60 ms | — | 2.58 ms | 1.79× | — |
+
+On the small source repo, the converted `.git` directory is 4.5× larger (0.36 MiB vs. 0.08 MiB) because `bolt` does not compress or delta-encode objects yet. Nothing has been measured at monorepo scale (gigabytes or hundreds of thousands of commits). Full numbers, spreads, disk sizes, conversion times, and overlay-mode costs are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Optional: digest-pinned branch and tag names
+
+If you want a branch or tag name itself to pin a specific 64-hex BLAKE3 commit ID (for instance, in a release pipeline or CI script), append `+blake3-<64-lowercase-hex>` to the ref name (such as `refs/tags/v1.0+blake3-<64-hex>`). Both overlay mode (`reference-transaction` and `git bolt check`) and BLAKE3-only mode (`bolt tag` and `bolt fsck`) recognize this suffix and refuse any update where the target commit's BLAKE3 ID does not match the pin. Ordinary ref names work without it.
 
 ## Documentation
 
-- [`DESIGN.md`](DESIGN.md) — overarching goals, enabling sub-goals, 4-stage upgrade process, Stage 4 architecture, and concrete Stage 4 benefits.
-- [`SPEC.md`](SPEC.md) — normative byte-level specification covering Stages 1–3 and Stage 4 (`b3-only`).
-- [`BENCHMARKS.md`](BENCHMARKS.md) — head-to-head Apple M6 benchmarks (`python3 tools/bench.py`) vs. stock Git 2.56.1 (`SHA1DC` + zlib).
-- [`QUALITY.md`](QUALITY.md) — safety counts, Stage 4 zero-SHA-1 isolation checks, and 12 planted-fault controls.
-- [`SECURITY.md`](SECURITY.md) — threat model across Stages 1–4 and private vulnerability reporting.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — running tests, planted-fault controls, and `tools/land.py`.
+- [DESIGN.md](DESIGN.md) — problem statement, trade-offs, why BLAKE3 instead of Git's SHA-256 mode, and how the two modes fit together.
+- [SPEC.md](SPEC.md) — normative byte formats, context strings, verification rules, and wire framing.
+- [BENCHMARKS.md](BENCHMARKS.md) — full measurements, methodology, disk-size costs, and overlay-mode overhead.
+- [SECURITY.md](SECURITY.md) — threat model, what each mode prevents, what it does not prevent, and vulnerability reporting.
+- [QUALITY.md](QUALITY.md) — dependencies, compiler and script checks, planted-fault controls, and what is not yet done.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — prerequisites, development workflow, and required checks.
 
----
+## License
 
-## Appendix: Optional Advanced Features (Completely Deferred)
-
-You never need either feature below to adopt `git-bolt` or complete the upgrade to Stage 4 `b3-only` mode:
-
-1. **Optional digest-bound tag names (`+blake3-<64>`):** If you ever want an immutable dependency pin inside a tag name (e.g. `v2.4.0+blake3-<64-hex>`), `git-bolt` recognizes and enforces `+blake3-<64>` automatically in both Stages 1–3 and Stage 4 (`SPEC.md §2`).
-2. **Optional post-quantum commit/tag signatures & self-certifying names (separate crate):** If you also want post-quantum `BLINCS-48-X` whole-snapshot signatures and `.blincs-<52>` self-certifying repository/branch names, see the separate [`git-signet`](https://github.com/jasonhadler25/git-signet) companion crate built on [`signet`](https://github.com/jasonhadler25/signet). `git-bolt` itself does **not** depend on `signet`; its Stage 4 `WitnessStore` stores detached binary witnesses generically so any external signing tool (GPG, SSH, or `git-signet`) composes cleanly without bloating `git-bolt`.
-
----
-
-## Licensing
-
-Use `git-bolt` under **any one** of: `MIT`, `Apache-2.0`, `TGPPL-1.0`, or `BOSL-1.0` (`LICENSE-*`).
+Dual-/multi-licensed under your choice of [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt).
