@@ -42,7 +42,7 @@ That gives three useful properties:
 - Two commits that differ only in their signature share one BLAKE3 ID.
 - Because the canonical object model contains no SHA-1 references (except unmigrated submodules), commits created today already have stable BLAKE3 identities if a team or future tool ever converts a repository to a pure-BLAKE3 store.
 
-The experimental pure-BLAKE3 repository engine prototype lives in a separate repository rather than inside `git-bolt`, keeping `git-bolt` minimal (about 1,500 lines of shipped Rust and one direct runtime dependency) and avoiding exposing overlay users to unfinished storage experiments.
+The experimental pure-BLAKE3 repository engine prototype lives in a separate repository rather than inside `git-bolt`, keeping `git-bolt` minimal (about 1,900 lines of shipped Rust and one direct runtime dependency) and avoiding exposing overlay users to unfinished storage experiments.
 
 One exception exists for submodules: if a submodule is not checked out locally at commit time, its tree entry embeds its 20-byte legacy SHA-1 commit ID with a distinct tag byte (`0x01` instead of `0x02`). A SHA-1 collision inside an unmigrated submodule is therefore not detected.
 
