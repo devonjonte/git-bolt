@@ -254,7 +254,10 @@ impl GitRepo {
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
         let out = self.run_output(["config", "--get", "--", key])?;
         if out.status.success() {
-            return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()));
+            let raw = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
+            let val = raw.strip_suffix('\n').unwrap_or(&raw);
+            let val = val.strip_suffix('\r').unwrap_or(val);
+            return Ok(Some(val.to_owned()));
         }
         if out.status.code() == Some(1) {
             return Ok(None);
@@ -282,6 +285,23 @@ impl GitRepo {
     pub fn work_tree(&self) -> Option<PathBuf> {
         if self.is_bare {
             return None;
+        }
+        if let Ok(out) = Command::new(&self.real_git)
+            .arg("--no-replace-objects")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            && out.status.success()
+            && let Ok(s) = String::from_utf8(out.stdout)
+        {
+            let trimmed = s.strip_suffix('\n').unwrap_or(&s);
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.join(".git").exists() {
+                    return Some(p);
+                }
+            }
         }
         self.git_dir.parent().map(Path::to_path_buf)
     }

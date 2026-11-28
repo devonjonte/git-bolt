@@ -106,7 +106,7 @@ pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
     let (tree, parents) = parse_commit_tree_and_parents(&raw).map_err(ChainError::mismatch)?;
     let (header_bytes, _) = split_header_body(&raw);
 
-    let mut tree_claims: Vec<(Oid, B3Digest)> = Vec::new();
+    let mut tree_claim: Option<(Oid, B3Digest)> = None;
     let mut parent_claims: Vec<B3Digest> = Vec::new();
     let mut gitlinks: GitlinkMap = BTreeMap::new();
 
@@ -115,61 +115,65 @@ pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
             continue;
         }
         if let Some(rest) = line.strip_prefix(HEADER_TREE_PREFIX) {
-            let s = std::str::from_utf8(rest).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-tree header"))?;
-            let parts: Vec<&str> = s.split(' ').collect();
-            if parts.first() == Some(&"blake3") {
-                if parts.len() != 3 {
+            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+                let s = std::str::from_utf8(args).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-tree header"))?;
+                let mut it = s.split(' ');
+                let (Some(tree_hex), Some(dig_hex), None) = (it.next(), it.next(), it.next()) else {
                     return Err(ChainError::mismatch(format!("malformed bolt-tree blake3 header: {s:?}")));
+                };
+                if tree_claim.is_some() {
+                    return Err(ChainError::mismatch("duplicate bolt-tree blake3 headers"));
                 }
-                let claim_tree = decode_lower_hex::<20>(parts[1]).map_err(|e| ChainError::mismatch(format!("bad bolt-tree id: {e}")))?;
-                let claim_dig = decode_lower_hex::<32>(parts[2]).map_err(|e| ChainError::mismatch(format!("bad bolt-tree digest: {e}")))?;
-                tree_claims.push((claim_tree, claim_dig));
+                let claim_tree = decode_lower_hex::<20>(tree_hex).map_err(|e| ChainError::mismatch(format!("bad bolt-tree id: {e}")))?;
+                let claim_dig = decode_lower_hex::<32>(dig_hex).map_err(|e| ChainError::mismatch(format!("bad bolt-tree digest: {e}")))?;
+                tree_claim = Some((claim_tree, claim_dig));
+            } else if rest == b"blake3" {
+                return Err(ChainError::mismatch("malformed bolt-tree blake3 header: missing arguments"));
             }
         } else if let Some(rest) = line.strip_prefix(HEADER_PARENT_PREFIX) {
-            let s = std::str::from_utf8(rest).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-parent header"))?;
-            let parts: Vec<&str> = s.split(' ').collect();
-            if parts.first() == Some(&"blake3") {
-                if parts.len() != 2 {
+            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+                let s = std::str::from_utf8(args).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-parent header"))?;
+                if s.contains(' ') {
                     return Err(ChainError::mismatch(format!("malformed bolt-parent blake3 header: {s:?}")));
                 }
-                let claim_dig = decode_lower_hex::<32>(parts[1]).map_err(|e| ChainError::mismatch(format!("bad bolt-parent digest: {e}")))?;
+                let claim_dig = decode_lower_hex::<32>(s).map_err(|e| ChainError::mismatch(format!("bad bolt-parent digest: {e}")))?;
                 parent_claims.push(claim_dig);
+            } else if rest == b"blake3" {
+                return Err(ChainError::mismatch("malformed bolt-parent blake3 header: missing digest"));
             }
         } else if let Some(rest) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
-            let s = std::str::from_utf8(rest).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-gitlink header"))?;
-            let parts: Vec<&str> = s.split(' ').collect();
-            if parts.first() == Some(&"blake3") {
-                if parts.len() != 3 {
+            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+                let s = std::str::from_utf8(args).map_err(|_| ChainError::mismatch("non-UTF-8 bolt-gitlink header"))?;
+                let mut it = s.split(' ');
+                let (Some(sha1_hex), Some(b3_hex), None) = (it.next(), it.next(), it.next()) else {
                     return Err(ChainError::mismatch(format!("malformed bolt-gitlink blake3 header: {s:?}")));
-                }
-                let sub_sha1 = decode_lower_hex::<20>(parts[1]).map_err(|e| ChainError::mismatch(format!("bad bolt-gitlink sha1: {e}")))?;
-                let sub_b3 = decode_lower_hex::<32>(parts[2]).map_err(|e| ChainError::mismatch(format!("bad bolt-gitlink digest: {e}")))?;
+                };
+                let sub_sha1 = decode_lower_hex::<20>(sha1_hex).map_err(|e| ChainError::mismatch(format!("bad bolt-gitlink sha1: {e}")))?;
+                let sub_b3 = decode_lower_hex::<32>(b3_hex).map_err(|e| ChainError::mismatch(format!("bad bolt-gitlink digest: {e}")))?;
                 if let Some(prev) = gitlinks.insert(sub_sha1, sub_b3)
                     && prev != sub_b3
                 {
                     return Err(ChainError::mismatch("conflicting duplicate bolt-gitlink headers"));
                 }
+            } else if rest == b"blake3" {
+                return Err(ChainError::mismatch("malformed bolt-gitlink blake3 header: missing arguments"));
             }
         }
     }
 
-    let class = match tree_claims.as_slice() {
-        [] if parent_claims.is_empty() && gitlinks.is_empty() => CommitClass::Plain,
-        [] => return Err(ChainError::mismatch("bolt-parent/bolt-gitlink blake3 header(s) without bolt-tree header")),
-        [(claim_tree, claim_dig)] => {
-            if *claim_tree != tree {
-                CommitClass::Stale
-            } else if parent_claims.len() != parents.len() {
+    let class = match tree_claim {
+        None if parent_claims.is_empty() && gitlinks.is_empty() => CommitClass::Plain,
+        None => return Err(ChainError::mismatch("bolt-parent/bolt-gitlink blake3 header(s) without bolt-tree header")),
+        Some((claim_tree, claim_dig)) => {
+            if parent_claims.len() != parents.len() {
                 return Err(ChainError::mismatch(format!(
                     "bolt-parent count ({}) does not match commit parent count ({})",
                     parent_claims.len(),
                     parents.len()
                 )));
-            } else {
-                CommitClass::Carrying { expected_tree: *claim_dig, expected_parents: parent_claims, gitlinks }
             }
+            if claim_tree != tree { CommitClass::Stale } else { CommitClass::Carrying { expected_tree: claim_dig, expected_parents: parent_claims, gitlinks } }
         }
-        _ => return Err(ChainError::mismatch("duplicate bolt-tree blake3 headers")),
     };
 
     Ok(ParsedCommit { raw, tree, parents, class })
@@ -209,15 +213,17 @@ pub fn hash_blob_streaming(repo: &mut GitRepo, ctx: &ContextKeys, oid: &Oid, cac
 }
 
 /// Resolve any locally checked-out submodule gitlinks inside `root_tree` into a `GitlinkMap`.
+/// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
+/// headers are never copied into `bolt-gitlink`.
 pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
     let mut out = BTreeMap::new();
     let Some(work_tree) = repo.work_tree() else {
         return Ok(out);
     };
-    let mut stack: Vec<(Oid, std::path::PathBuf)> = vec![(*root_tree, work_tree)];
-    let mut seen: HashSet<Oid> = HashSet::new();
-    while let Some((tree_oid, dir_path)) = stack.pop() {
-        if stack.len() >= MAX_TREE_DEPTH || !seen.insert(tree_oid) {
+    let mut stack: Vec<(Oid, std::path::PathBuf, usize)> = vec![(*root_tree, work_tree, 0)];
+    let mut seen: HashSet<(Oid, std::path::PathBuf)> = HashSet::new();
+    while let Some((tree_oid, dir_path, depth)) = stack.pop() {
+        if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
         }
         let (kind, raw) = repo.read_object(&tree_oid).map_err(ChainError::store)?;
@@ -230,16 +236,15 @@ pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: 
             };
             let child_path = dir_path.join(name_str);
             if e.is_dir {
-                stack.push((e.oid, child_path));
+                stack.push((e.oid, child_path, depth + 1));
             } else if e.is_gitlink
                 && !out.contains_key(&e.oid)
                 && child_path.join(".git").exists()
                 && let Ok(mut sub_repo) = GitRepo::open(Some(&child_path))
+                && let Ok(rep) = verify_commit_chain(&mut sub_repo, ctx, &e.oid, None, true, true)
+                && let Some(sub_b3) = rep.digest
             {
-                let mut sub_cache = DigestCache::memory_only();
-                if let Ok(sub_b3) = compute_commit_digest(&mut sub_repo, ctx, &e.oid, &mut sub_cache) {
-                    out.insert(e.oid, sub_b3);
-                }
+                out.insert(e.oid, sub_b3);
             }
         }
     }
@@ -403,9 +408,6 @@ pub fn peel_to_commit(repo: &mut GitRepo, start: &Oid) -> Result<Oid, ChainError
             ObjKind::Tag => {
                 let (_, raw) = repo.read_object(&cur).map_err(ChainError::store)?;
                 let (next, decl_kind) = parse_tag_target(&raw).map_err(ChainError::mismatch)?;
-                if decl_kind != ObjKind::Commit && decl_kind != ObjKind::Tag {
-                    return Err(ChainError::not_a_commit(format!("tag targets {}", decl_kind.as_str())));
-                }
                 cur = next;
                 expected_kind = Some(decl_kind);
             }
@@ -506,7 +508,7 @@ pub fn verify_commit_chain(
 
     let tip_digest = if let Some(d) = cache.get_commit(tip) {
         Some(d)
-    } else if need_tip_digest || expected_digest.is_some() || carrying_commits > 0 {
+    } else if need_tip_digest || expected_digest.is_some() {
         Some(compute_commit_digest(repo, ctx, tip, &mut cache)?)
     } else {
         None
@@ -521,7 +523,9 @@ pub fn verify_commit_chain(
     Ok(VerifyReport { commit_oid: *tip, digest: tip_digest, carrying_commits, plain_commits, tip_carries_lines, shallow_boundary_hit })
 }
 
-/// Insert `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers immediately after `committer`.
+/// Insert `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers immediately after the
+/// `committer` header block (including any space-prefixed continuation lines), preserving
+/// any unrelated headers intact.
 pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
 
@@ -529,6 +533,7 @@ pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Diges
     let mut new_lines: Vec<Vec<u8>> = Vec::with_capacity(lines.len() + 1 + parent_digs.len() + gitlinks.len());
     let mut inserted = false;
     let mut skipping_cont = false;
+    let mut after_committer = false;
 
     for line in &lines {
         if line.starts_with(b" ") {
@@ -538,20 +543,19 @@ pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Diges
             new_lines.push(line.to_vec());
             continue;
         }
-        if line.starts_with(HEADER_TREE_PREFIX)
-            || line.starts_with(HEADER_PARENT_PREFIX)
-            || line.starts_with(HEADER_GITLINK_PREFIX)
-            || line.starts_with(b"signet-tree ")
-            || line.starts_with(b"signet-parent ")
-        {
+        if after_committer && !inserted {
+            append_bolt_header_lines(&mut new_lines, tree_oid, tree_dig, parent_digs, gitlinks);
+            inserted = true;
+            after_committer = false;
+        }
+        if line.starts_with(HEADER_TREE_PREFIX) || line.starts_with(HEADER_PARENT_PREFIX) || line.starts_with(HEADER_GITLINK_PREFIX) {
             skipping_cont = true;
             continue;
         }
         skipping_cont = false;
         new_lines.push(line.to_vec());
         if line.starts_with(b"committer ") && !inserted {
-            append_bolt_header_lines(&mut new_lines, tree_oid, tree_dig, parent_digs, gitlinks);
-            inserted = true;
+            after_committer = true;
         }
     }
     if !inserted {

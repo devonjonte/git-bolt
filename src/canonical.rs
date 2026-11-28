@@ -8,6 +8,7 @@ use crate::hex::to_hex;
 use blake3_servil_core::throughput::{TreeHasher, context_key};
 use blake3_servil_core::{ContextKey, Mode, convenience, initialize};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// 32-byte canonical BLAKE3 digest (`b3_blob`, `b3_tree`, or `b3_commit`).
 pub type B3Digest = [u8; 32];
@@ -110,12 +111,7 @@ pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir:
         Ordering::Equal => {
             let ca = a_name.get(min_len).copied().or(if a_is_dir { Some(b'/') } else { None });
             let cb = b_name.get(min_len).copied().or(if b_is_dir { Some(b'/') } else { None });
-            match (ca, cb) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (Some(x), Some(y)) => x.cmp(&y),
-            }
+            ca.cmp(&cb)
         }
         other => other,
     }
@@ -166,13 +162,14 @@ impl CanonicalTreeEntry {
 /// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR`.
 pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
+    let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
     for (idx, e) in entries.iter().enumerate() {
         validate_tree_entry_name(&e.name)?;
+        if !seen_names.insert(e.name.as_slice()) {
+            return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(&e.name)));
+        }
         if idx > 0 {
             let prev = &entries[idx - 1];
-            if prev.name == e.name {
-                return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(&e.name)));
-            }
             if git_tree_name_cmp(&prev.name, prev.is_dir(), &e.name, e.is_dir()) != Ordering::Less {
                 return Err(format!("unsorted tree entries: {:?} >= {:?}", String::from_utf8_lossy(&prev.name), String::from_utf8_lossy(&e.name)));
             }

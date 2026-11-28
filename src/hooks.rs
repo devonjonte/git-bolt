@@ -146,6 +146,10 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
         return Ok(());
     }
+    // Git passes "1" as the first hook argument for squash merges (where HEAD is unchanged).
+    if env::args().nth(2).as_deref() == Some("1") {
+        return Ok(());
+    }
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse("HEAD")?;
     let (kind, raw) = repo.read_object(&head_oid).map_err(|e| e.message)?;
@@ -171,7 +175,25 @@ pub fn run_post_rewrite_hook() -> Result<(), String> {
     if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
         return Ok(());
     }
-    let _ = read_bounded_stdin(MAX_HOOK_STDIN_BYTES);
+    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
+    let text = std::str::from_utf8(&stdin_bytes).map_err(|_| "post-rewrite stdin is not valid UTF-8".to_string())?;
+    let repo = GitRepo::open(None)?;
+    let head_hex = to_hex(&repo.rev_parse("HEAD")?);
+    let mut saw_any = false;
+    let mut head_was_rewritten = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if line.split(' ').nth(1) == Some(head_hex.as_str()) {
+            head_was_rewritten = true;
+            break;
+        }
+    }
+    if saw_any && !head_was_rewritten {
+        return Ok(());
+    }
     run_post_commit_hook()
 }
 
@@ -188,6 +210,54 @@ pub struct RefUpdate {
     pub target: RefTarget,
 }
 
+fn load_missing_policy(repo: &GitRepo) -> Result<String, String> {
+    let missing_policy = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
+    if !matches!(missing_policy.as_str(), "ignore" | "warn" | "error") {
+        return Err(format!("invalid bolt.missing config {missing_policy:?}"));
+    }
+    Ok(missing_policy)
+}
+
+/// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` pins and `missing_policy`.
+/// Returns `Ok(Some(tip_carries_lines))` for commit/commit-tag targets, or `Ok(None)` for unpinned non-commits.
+fn verify_single_ref(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    refname: &str,
+    new_oid: &Oid,
+    missing_policy: &str,
+    skip_local_when_ignore: bool,
+) -> Result<Option<bool>, String> {
+    let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
+    let is_local_branch = !repo.is_bare && (refname == "HEAD" || refname.starts_with("refs/heads/"));
+    if skip_local_when_ignore && is_local_branch && b3_pin.is_none() && missing_policy == "ignore" {
+        return Ok(None);
+    }
+
+    let commit_oid = match peel_to_commit(repo, new_oid) {
+        Ok(c) => c,
+        Err(e) if e.kind == ChainErrorKind::NotACommit => {
+            if b3_pin.is_some() {
+                return Err(format!("ref {} pins a BLAKE3 commit digest but {}", sanitize_for_tty(refname), e.message));
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+    };
+
+    let report =
+        verify_commit_chain(repo, ctx, &commit_oid, b3_pin.as_ref(), true, false).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+
+    if !report.tip_carries_lines && !is_local_branch {
+        match missing_policy {
+            "error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
+            "warn" => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
+            _ => {}
+        }
+    }
+    Ok(Some(report.tip_carries_lines))
+}
+
 /// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,
 /// and optional `+blake3-<64>` refname pins.
 pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(), String> {
@@ -195,58 +265,39 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
         return Ok(());
     }
     let ctx = ContextKeys::new();
-    let missing_policy = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
-    if !matches!(missing_policy.as_str(), "ignore" | "warn" | "error") {
-        return Err(format!("invalid bolt.missing config {missing_policy:?}"));
-    }
+    let missing_policy = load_missing_policy(repo)?;
 
     for u in updates {
-        let refname = u.refname.as_str();
         let new_oid = match &u.target {
             RefTarget::Delete | RefTarget::Symbolic(_) => continue,
             RefTarget::Object(oid) => *oid,
         };
-        let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
-
-        let is_local_branch = !repo.is_bare && (refname == "HEAD" || refname.starts_with("refs/heads/"));
-        if is_local_branch && b3_pin.is_none() && missing_policy == "ignore" {
-            continue;
-        }
-
-        let commit_oid = match peel_to_commit(repo, &new_oid) {
-            Ok(c) => c,
-            Err(e) if e.kind == ChainErrorKind::NotACommit => {
-                if b3_pin.is_some() {
-                    return Err(format!("ref {} pins a BLAKE3 commit digest but {}", sanitize_for_tty(refname), e.message));
-                }
-                continue;
-            }
-            Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
-        };
-
-        let report = verify_commit_chain(repo, &ctx, &commit_oid, b3_pin.as_ref(), true, false)
-            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-
-        if !report.tip_carries_lines && !is_local_branch {
-            match missing_policy.as_str() {
-                "error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
-                "warn" => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
-                _ => {}
-            }
-        }
+        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, &missing_policy, true)?;
     }
     Ok(())
+}
+
+fn parse_ref_tx_token(tok: &str, label: &str) -> Result<RefTarget, String> {
+    if let Some(sym) = tok.strip_prefix("ref:") {
+        if sym.is_empty() {
+            return Err(format!("malformed reference-transaction {label}: empty symbolic target"));
+        }
+        Ok(RefTarget::Symbolic(sym.to_owned()))
+    } else {
+        let oid = decode_lower_hex::<20>(tok).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
+        if oid == ZERO_OID { Ok(RefTarget::Delete) } else { Ok(RefTarget::Object(oid)) }
+    }
 }
 
 /// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`).
 pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>, String> {
     let text = std::str::from_utf8(stdin_bytes).map_err(|_| "reference-transaction stdin is not valid UTF-8".to_string())?;
     let mut updates = Vec::new();
-    for line in text.lines() {
+    for line in text.split('\n') {
         if line.is_empty() {
             continue;
         }
-        let Some((_old_s, rest)) = line.split_once(' ') else {
+        let Some((old_s, rest)) = line.split_once(' ') else {
             return Err("malformed reference-transaction record: missing first ASCII space".into());
         };
         let Some((new_s, refname)) = rest.split_once(' ') else {
@@ -255,12 +306,8 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
         if refname.is_empty() {
             return Err("malformed reference-transaction record: empty refname".into());
         }
-        let target = if let Some(sym) = new_s.strip_prefix("ref:") {
-            RefTarget::Symbolic(sym.to_owned())
-        } else {
-            let oid = decode_lower_hex::<20>(new_s).map_err(|e| format!("malformed reference-transaction new ID {new_s:?}: {e}"))?;
-            if oid == ZERO_OID { RefTarget::Delete } else { RefTarget::Object(oid) }
-        };
+        let _ = parse_ref_tx_token(old_s, "old ID")?;
+        let target = parse_ref_tx_token(new_s, "new ID")?;
         updates.push(RefUpdate { refname: refname.to_owned(), target });
     }
     Ok(updates)
@@ -304,27 +351,20 @@ pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3
     ))
 }
 
-/// Verify all refs in a repository (run alongside `git fsck`).
+/// Verify all refs in a repository in one pass (run alongside `git fsck`).
 pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
     let refs = repo.for_each_ref(None)?;
-    let mut updates = Vec::with_capacity(refs.len());
-    for (refname, oid) in &refs {
-        updates.push(RefUpdate { refname: refname.clone(), target: RefTarget::Object(*oid) });
-    }
-    verify_ref_batch(repo, &updates)?;
-
     let ctx = ContextKeys::new();
+    let missing_policy = load_missing_policy(repo)?;
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
-    for (_refname, oid) in &refs {
-        let Ok(commit_oid) = peel_to_commit(repo, oid) else {
-            continue;
-        };
-        let rep = verify_commit_chain(repo, &ctx, &commit_oid, None, true, false).map_err(|e| e.message)?;
-        if rep.tip_carries_lines {
-            carrying_tips += 1;
+    for (refname, oid) in &refs {
+        if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, &missing_policy, false)? {
+            checked += 1;
+            if carries {
+                carrying_tips += 1;
+            }
         }
-        checked += 1;
     }
     Ok(format!("git-bolt fsck: {checked} ref(s) verified cleanly ({carrying_tips} carrying BLAKE3 headers)."))
 }
@@ -333,12 +373,15 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
 pub fn coverage_report(repo: &mut GitRepo) -> Result<String, String> {
     let ctx = ContextKeys::new();
     let refs = repo.for_each_ref(None)?;
+    let missing_policy = load_missing_policy(repo)?;
     let mut total_refs = 0usize;
     let mut carrying_refs = 0usize;
     let mut plain_refs: Vec<String> = Vec::new();
     for (refname, oid) in &refs {
-        let Ok(commit_oid) = peel_to_commit(repo, oid) else {
-            continue;
+        let commit_oid = match peel_to_commit(repo, oid) {
+            Ok(c) => c,
+            Err(e) if e.kind == ChainErrorKind::NotACommit => continue,
+            Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
         };
         total_refs += 1;
         let rep = verify_commit_chain(repo, &ctx, &commit_oid, None, true, false).map_err(|e| e.message)?;
@@ -348,7 +391,6 @@ pub fn coverage_report(repo: &mut GitRepo) -> Result<String, String> {
             plain_refs.push(refname.clone());
         }
     }
-    let missing_policy = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
     let mut out = format!("git-bolt coverage (policy: bolt.missing={missing_policy}): {carrying_refs}/{total_refs} ref tips carry BLAKE3 headers.");
     for r in &plain_refs {
         out.push_str(&format!("\n  plain tip: {}", sanitize_for_tty(r)));
