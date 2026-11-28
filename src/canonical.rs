@@ -1,16 +1,16 @@
 //! Canonical SHA-1-free BLAKE3 object model for `git-bolt` (`SPEC.md §2`).
 //!
-//! Blobs (`b3_blob`), trees (`b3_tree`), commits (`b3_commit`), and annotated tags (`b3_tag`)
-//! are hashed over canonical, SHA-1-free, signature-free byte encodings so that adding or
-//! removing `bolt-*` headers never changes a commit's BLAKE3 ID.
+//! Blobs (`b3_blob`), trees (`b3_tree`), and commits (`b3_commit`) are hashed over canonical,
+//! SHA-1-free, signature-free byte encodings so that adding or removing `bolt-*` headers never
+//! changes a commit's BLAKE3 ID.
 
 use crate::hex::to_hex;
 use blake3_servil_core::throughput::{TreeHasher, context_key};
 use blake3_servil_core::{ContextKey, Mode, convenience, initialize};
 use std::cmp::Ordering;
 
-/// 32-byte canonical BLAKE3 object ID (`b3_blob`, `b3_tree`, `b3_commit`, or `b3_tag`).
-pub type B3Oid = [u8; 32];
+/// 32-byte canonical BLAKE3 digest (`b3_blob`, `b3_tree`, or `b3_commit`).
+pub type B3Digest = [u8; 32];
 
 pub const MAX_TREE_DEPTH: usize = 4_096;
 pub const SMALL_BLOB_THRESHOLD: usize = 16_384;
@@ -19,7 +19,6 @@ pub const SMALL_BLOB_THRESHOLD: usize = 16_384;
 pub const CTX_FILE: &str = "git-bolt 2026-11-28 file";
 pub const CTX_DIR: &str = "git-bolt 2026-11-28 directory";
 pub const CTX_COMMIT: &str = "git-bolt 2026-11-28 commit";
-pub const CTX_TAG: &str = "git-bolt 2026-11-28 tag";
 
 pub const GITLINK_TAG_LEGACY_SHA1: u8 = 0x01;
 pub const GITLINK_TAG_BLAKE3: u8 = 0x02;
@@ -29,7 +28,6 @@ pub struct ContextKeys {
     pub file: ContextKey,
     pub dir: ContextKey,
     pub commit: ContextKey,
-    pub tag: ContextKey,
 }
 
 impl Default for ContextKeys {
@@ -41,11 +39,11 @@ impl Default for ContextKeys {
 impl ContextKeys {
     pub fn new() -> Self {
         initialize();
-        Self { file: context_key(CTX_FILE), dir: context_key(CTX_DIR), commit: context_key(CTX_COMMIT), tag: context_key(CTX_TAG) }
+        Self { file: context_key(CTX_FILE), dir: context_key(CTX_DIR), commit: context_key(CTX_COMMIT) }
     }
 
     #[inline]
-    pub fn hash_file(&self, bytes: &[u8]) -> B3Oid {
+    pub fn hash_file(&self, bytes: &[u8]) -> B3Digest {
         if bytes.len() <= SMALL_BLOB_THRESHOLD {
             *TreeHasher::new(Mode::DeriveKeyWith(&self.file)).on_this_core().hash(bytes).as_bytes()
         } else {
@@ -54,22 +52,17 @@ impl ContextKeys {
     }
 
     #[inline]
-    pub fn hash_dir(&self, encoded: &[u8]) -> B3Oid {
+    pub fn hash_dir(&self, encoded: &[u8]) -> B3Digest {
         *convenience::hash_with(Mode::DeriveKeyWith(&self.dir), encoded).as_bytes()
     }
 
     #[inline]
-    pub fn hash_commit(&self, canonical_commit: &[u8]) -> B3Oid {
+    pub fn hash_commit(&self, canonical_commit: &[u8]) -> B3Digest {
         *convenience::hash_with(Mode::DeriveKeyWith(&self.commit), canonical_commit).as_bytes()
-    }
-
-    #[inline]
-    pub fn hash_tag(&self, canonical_tag: &[u8]) -> B3Oid {
-        *convenience::hash_with(Mode::DeriveKeyWith(&self.tag), canonical_tag).as_bytes()
     }
 }
 
-/// Strip ASCII/Unicode control and bidirectional formatting characters before terminal output.
+/// Replace ASCII/Unicode control and bidirectional-formatting characters with `?` before printing.
 pub fn sanitize_for_tty(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -83,8 +76,8 @@ pub fn sanitize_for_tty(s: &str) -> String {
     out
 }
 
-/// Split raw commit/tag bytes into `(header_bytes, Some(body_bytes))` when `\n\n` is present,
-/// or `(raw, None)` otherwise.
+/// Split raw commit bytes at the first `\n\n` into `(header_bytes, Some(body_bytes))`,
+/// or `(raw, None)` if `\n\n` is absent.
 pub fn split_header_body(raw: &[u8]) -> (&[u8], Option<&[u8]>) {
     match raw.windows(2).position(|w| w == b"\n\n") {
         Some(pos) => (&raw[..pos], Some(&raw[pos + 2..])),
@@ -92,7 +85,7 @@ pub fn split_header_body(raw: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// Validate and canonicalize an octal Git tree mode string (stripping leading zeros: `040000` -> `40000`).
+/// Validate an octal Git tree mode string and strip leading zeros (`040000` -> `40000`).
 pub fn canonicalize_mode(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     if raw.is_empty() || !raw.iter().all(|&b| matches!(b, b'0'..=b'7')) {
         return Err(format!("malformed tree mode {:?}", String::from_utf8_lossy(raw)));
@@ -102,7 +95,7 @@ pub fn canonicalize_mode(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     Ok((trimmed.to_vec(), val))
 }
 
-/// Validate a single tree entry filename (non-empty, not `.` or `..`, no `/` or NUL).
+/// Reject empty, `.`, `..`, `/`, or NUL bytes in a single tree entry name.
 pub fn validate_tree_entry_name(name: &[u8]) -> Result<(), String> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
         return Err(format!("invalid tree entry name {:?}", String::from_utf8_lossy(name)));
@@ -110,7 +103,7 @@ pub fn validate_tree_entry_name(name: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonical Git tree sort comparator (directories sort as if suffixed with `/`).
+/// Canonical Git tree sort order (directories sort as if suffixed with `/`).
 pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir: bool) -> Ordering {
     let min_len = a_name.len().min(b_name.len());
     match a_name[..min_len].cmp(&b_name[..min_len]) {
@@ -131,11 +124,11 @@ pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitlinkTarget {
     LegacySha1([u8; 20]),
-    Blake3(B3Oid),
+    Blake3(B3Digest),
 }
 
 impl GitlinkTarget {
-    pub fn write_tagged(&self, dst: &mut Vec<u8>) {
+    fn write_tagged(&self, dst: &mut Vec<u8>) {
         match self {
             Self::LegacySha1(sha1) => {
                 dst.push(GITLINK_TAG_LEGACY_SHA1);
@@ -151,8 +144,8 @@ impl GitlinkTarget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalTreeTarget {
-    Blob(B3Oid),
-    Tree(B3Oid),
+    Blob(B3Digest),
+    Tree(B3Digest),
     Gitlink(GitlinkTarget),
 }
 
@@ -168,16 +161,9 @@ impl CanonicalTreeEntry {
     pub fn is_dir(&self) -> bool {
         self.mode_val == 0o040000
     }
-
-    pub fn write_prefix(&self, dst: &mut Vec<u8>) {
-        dst.extend_from_slice(&self.mode);
-        dst.push(b' ');
-        dst.extend_from_slice(&self.name);
-        dst.push(0);
-    }
 }
 
-/// Encode canonical sorted tree entries into the exact byte format hashed by `CTX_DIR`.
+/// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR`.
 pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
     for (idx, e) in entries.iter().enumerate() {
@@ -191,9 +177,12 @@ pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, 
                 return Err(format!("unsorted tree entries: {:?} >= {:?}", String::from_utf8_lossy(&prev.name), String::from_utf8_lossy(&e.name)));
             }
         }
-        e.write_prefix(&mut out);
+        out.extend_from_slice(&e.mode);
+        out.push(b' ');
+        out.extend_from_slice(&e.name);
+        out.push(0);
         match e.target {
-            CanonicalTreeTarget::Blob(oid) | CanonicalTreeTarget::Tree(oid) => out.extend_from_slice(&oid),
+            CanonicalTreeTarget::Blob(id) | CanonicalTreeTarget::Tree(id) => out.extend_from_slice(&id),
             CanonicalTreeTarget::Gitlink(g) => g.write_tagged(&mut out),
         }
     }
@@ -212,9 +201,9 @@ fn is_stripped_commit_header(line: &[u8]) -> bool {
         || line.starts_with(b"gpgsig-sha256 ")
 }
 
-/// Construct the canonical SHA-1-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
+/// Build the SHA-1-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
 /// from `tree_b3`, ordered `parent_b3s`, and a raw Git commit.
-pub fn build_canonical_commit(tree_b3: &B3Oid, parent_b3s: &[B3Oid], raw_commit: &[u8]) -> Vec<u8> {
+pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_b3s.len()));
     out.extend_from_slice(b"tree ");
@@ -255,81 +244,8 @@ pub fn build_canonical_commit(tree_b3: &B3Oid, parent_b3s: &[B3Oid], raw_commit:
     out
 }
 
-/// Extract an opaque `gpgsig` header block (if any) from a raw Git commit so overlay hooks
-/// never modify commits signed by another tool.
-pub fn extract_raw_gpgsig(raw_commit: &[u8]) -> Option<Vec<u8>> {
+/// Return `true` if `raw_commit` carries a `gpgsig` or `gpgsig-sha256` signature header.
+pub fn has_gpgsig_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
-    let lines: Vec<&[u8]> = header_bytes.split(|&b| b == b'\n').collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        if let Some(rest) = lines[i].strip_prefix(b"gpgsig ") {
-            let mut out = Vec::new();
-            out.extend_from_slice(rest);
-            out.push(b'\n');
-            i += 1;
-            while i < lines.len() && lines[i].starts_with(b" ") {
-                out.extend_from_slice(&lines[i][1..]);
-                out.push(b'\n');
-                i += 1;
-            }
-            return Some(out);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Split a raw annotated tag into `(body_without_trailing_pem_signature, optional_signature_bytes)`.
-pub fn split_tag_trailing_sig(raw_tag: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let (header_bytes, Some(body)) = split_header_body(raw_tag) else {
-        return (raw_tag, None);
-    };
-    let body_start = header_bytes.len() + 2;
-    let mut off = 0usize;
-    while off < body.len() {
-        let rest = &body[off..];
-        if rest.starts_with(b"-----BEGIN PGP SIGNATURE-----")
-            || rest.starts_with(b"-----BEGIN SSH SIGNATURE-----")
-            || rest.starts_with(b"-----BEGIN SIGNED MESSAGE-----")
-        {
-            return (&raw_tag[..body_start + off], Some(rest));
-        }
-        match rest.iter().position(|&b| b == b'\n') {
-            Some(nl) => off += nl + 1,
-            None => break,
-        }
-    }
-    (raw_tag, None)
-}
-
-/// Construct the canonical SHA-1-free, signature-free `CanonicalTag` bytes (`SPEC.md §2.4`).
-pub fn build_canonical_tag(target_b3: &B3Oid, raw_tag_without_sig: &[u8]) -> Result<Vec<u8>, String> {
-    let (header_bytes, body_opt) = split_header_body(raw_tag_without_sig);
-    let mut out = Vec::with_capacity(raw_tag_without_sig.len() + 32);
-    out.extend_from_slice(b"object ");
-    out.extend_from_slice(to_hex(target_b3).as_bytes());
-    out.push(b'\n');
-
-    let mut saw_object = false;
-    for line in header_bytes.split(|&b| b == b'\n') {
-        if line.starts_with(b"object ") {
-            if saw_object {
-                return Err("tag has duplicate object headers".into());
-            }
-            saw_object = true;
-            continue;
-        }
-        out.extend_from_slice(line);
-        out.push(b'\n');
-    }
-    if !saw_object {
-        return Err("tag missing object header".into());
-    }
-    if let Some(body) = body_opt {
-        out.push(b'\n');
-        out.extend_from_slice(body);
-    } else if out.ends_with(b"\n") {
-        out.pop();
-    }
-    Ok(out)
+    header_bytes.split(|&b| b == b'\n').any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "))
 }

@@ -1,9 +1,10 @@
 use git_bolt::canonical::ContextKeys;
+use git_bolt::chain::{DigestCache, compute_commit_digest, peel_to_commit};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
-use git_bolt::overlay::{
-    DigestCache, check_revision, compute_commit_digest, coverage_report, disable_bolt, enable_bolt, fsck_repo, peel_to_commit, run_post_commit_hook,
-    run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
+use git_bolt::hooks::{
+    check_revision, coverage_report, disable_bolt, enable_bolt, fsck_repo, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
+    run_reference_transaction_hook, set_missing_policy,
 };
 use std::env;
 use std::process::ExitCode;

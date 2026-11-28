@@ -12,37 +12,37 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTROLS = [
     (
         "skip_bolt_tree_compare",
-        "src/overlay.rs",
+        "src/chain.rs",
         "if actual_tree != *expected_tree {",
         "if false && actual_tree != *expected_tree {",
     ),
     (
         "skip_bolt_parent_compare",
-        "src/overlay.rs",
+        "src/chain.rs",
         "if actual_p != *exp_p {",
         "if false && actual_p != *exp_p {",
     ),
     (
         "ignore_missing_error_policy",
-        "src/overlay.rs",
+        "src/hooks.rs",
         '"error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
         '"error" => {},',
     ),
     (
         "ignore_malformed_ref_tx_line",
-        "src/overlay.rs",
+        "src/hooks.rs",
         'return Err("malformed reference-transaction record: missing second ASCII space".into());',
         "continue;",
     ),
     (
         "disable_no_shallow_enforcement",
-        "src/overlay.rs",
+        "src/chain.rs",
         "let is_graft = allow_shallow && repo.shallow.contains(&oid);",
         "let is_graft = repo.shallow.contains(&oid);",
     ),
     (
         "allow_conflicting_expect_pin",
-        "src/overlay.rs",
+        "src/hooks.rs",
         '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),

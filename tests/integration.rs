@@ -1,14 +1,10 @@
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::{
-    CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, build_canonical_commit, build_canonical_tag, encode_canonical_tree,
-};
+use git_bolt::canonical::{CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, build_canonical_commit, encode_canonical_tree};
+use git_bolt::chain::{add_blake3_headers_to_commit, parse_commit, verify_commit_chain};
 use git_bolt::git::{GitRepo, ObjKind, resolve_real_git};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use git_bolt::overlay::{
-    RefTarget, RefUpdate, add_blake3_headers_to_commit, check_revision, coverage_report, fsck_repo, parse_commit, parse_ref_transaction_lines,
-    verify_commit_chain, verify_ref_batch,
-};
+use git_bolt::hooks::{RefTarget, RefUpdate, check_revision, coverage_report, fsck_repo, parse_ref_transaction_lines, verify_ref_batch};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -105,13 +101,8 @@ fn canonical_tree_commit_and_tag_encoding_and_strict_rejections() {
     let c2 = build_canonical_commit(&tree_b3, &[p_b3], raw_carrying.as_bytes());
     assert_eq!(c1, c2, "plain and carrying/signed commits MUST hash to identical CanonicalCommit");
 
-    // CanonicalTag encoding.
-    let commit_b3 = ctx.hash_commit(&c1);
-    let raw_tag = b"object 3333333333333333333333333333333333333333\ntype commit\ntag v1.0.0\ntagger A <a@b> 2 +0000\n\nrelease\n";
-    let ctag = build_canonical_tag(&commit_b3, raw_tag).unwrap();
-    assert!(ctag.starts_with(format!("object {}\n", to_hex(&commit_b3)).as_bytes()));
-
     // Optional +blake3-<64> parser rejects malformed/conflicting/walk-op pins.
+    let commit_b3 = ctx.hash_commit(&c1);
     let pin_hex = to_hex(&commit_b3);
     assert_eq!(extract_blake3_pin_from_refname(&format!("refs/tags/v1.0.0+blake3-{pin_hex}")).unwrap(), Some(commit_b3));
     assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}", &pin_hex[..48])).is_err());

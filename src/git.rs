@@ -208,7 +208,7 @@ impl GitRepo {
         let common_dir = PathBuf::from(lines[1]);
         let is_bare = lines[2] == "true";
         if lines[3] != "sha1" {
-            return Err(format!("unsupported git object format {:?}; git-signet requires sha1", lines[3]));
+            return Err(format!("unsupported git object format {:?}; git-bolt requires sha1", lines[3]));
         }
 
         let mut shallow = HashSet::new();
@@ -262,10 +262,6 @@ impl GitRepo {
         Err(format!("git config --get {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
-    pub fn config_get(&self, key: &str) -> Option<String> {
-        self.config_get_checked(key).ok().flatten()
-    }
-
     pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
         let mut child = self
             .cmd()
@@ -297,20 +293,6 @@ impl GitRepo {
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
-    }
-
-    pub fn list_remotes(&self) -> Result<Vec<(String, String)>, String> {
-        let out = self.run_output(["remote"])?;
-        if !out.status.success() {
-            return Err(format!("git remote failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        let mut res = Vec::new();
-        for name in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(url) = self.config_get_checked(&format!("remote.{name}.url"))? {
-                res.push((name.to_owned(), url));
-            }
-        }
-        Ok(res)
     }
 
     pub fn for_each_ref(&self, pattern: Option<&str>) -> Result<Vec<(String, Oid)>, String> {
@@ -495,16 +477,6 @@ pub struct TreeEntry {
     pub oid: Oid,
     pub is_dir: bool,
     pub is_gitlink: bool,
-}
-
-impl TreeEntry {
-    /// Append canonical Git tree entry prefix `canon_mode || b' ' || name || b'\0'` to `dst`.
-    pub fn write_prefix(&self, dst: &mut Vec<u8>) {
-        dst.extend_from_slice(&self.mode);
-        dst.push(b' ');
-        dst.extend_from_slice(&self.name);
-        dst.push(0);
-    }
 }
 
 /// Strictly parse a raw Git tree object into canonicalized entries (validating octal mode, name, NUL framing, and 20-byte OID).
