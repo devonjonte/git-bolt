@@ -2,8 +2,8 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverage, ChainErrorKind, CommitmentStatus, VerifyReport, VerifySession, add_blake3_headers_to_commit, inspect_commit_chain, parse_commit,
-    peel_to_commit, verify_checked_out_submodules, verify_commit_chain_in_session,
+    AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, VerifyReport, VerifySession, add_blake3_headers_to_commit, inspect_commit_chain,
+    parse_commit, peel_to_commit, verify_checked_out_submodules, verify_commit_chain_in_session,
 };
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -121,8 +121,21 @@ fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Returns `true` ONLY when `git rev-parse --show-object-format` explicitly
+/// succeeds and reports `"sha256"`. Any error returns `false` so SHA-1 repos
+/// fail closed instead of silently bypassing integrity hooks (M7).
+fn is_explicit_sha256_repo() -> bool {
+    let Ok(mut cmd) = global_git_cmd() else {
+        return false;
+    };
+    match cmd.args(["rev-parse", "--show-object-format"]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() == "sha256",
+        _ => false,
+    }
+}
+
 pub fn run_post_commit_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
+    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
@@ -146,7 +159,7 @@ pub fn run_post_commit_hook() -> Result<(), String> {
 }
 
 pub fn run_post_merge_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
+    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
         return Ok(());
     }
     // Git passes "1" as the first hook argument for squash merges (where HEAD is unchanged).
@@ -175,7 +188,7 @@ pub fn run_post_merge_hook() -> Result<(), String> {
 }
 
 pub fn run_post_rewrite_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
+    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
         return Ok(());
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
@@ -249,9 +262,6 @@ fn verify_single_ref(
 ) -> Result<Option<bool>, String> {
     let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
-    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == "ignore" {
-        return Ok(None);
-    }
 
     let commit_oid = match peel_to_commit(repo, new_oid) {
         Ok(c) => c,
@@ -263,6 +273,20 @@ fn verify_single_ref(
         }
         Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
     };
+
+    // M3: Under `bolt.missing=ignore` on local operational/branch refs with no pin,
+    // fast-skip ONLY genuinely plain (non-carrying) commits in O(1); if the tip carries
+    // `bolt-*` headers (e.g. a tampered carrying commit fetched directly onto a local
+    // branch via `git fetch origin bad:refs/heads/bad` or `git pull <url> <branch>`),
+    // or carries malformed/stale headers, verify the full chain!
+    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == "ignore" {
+        let (_, raw) = repo.read_object(&commit_oid).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+        if let Ok(parsed) = parse_commit(raw)
+            && matches!(parsed.class, CommitClass::Plain)
+        {
+            return Ok(None);
+        }
+    }
 
     let report = verify_commit_chain_in_session(repo, ctx, &commit_oid, b3_pin.as_ref(), false, session)
         .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
@@ -334,7 +358,7 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
 }
 
 pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || phase != "prepared" {
+    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || phase != "prepared" || is_explicit_sha256_repo() {
         return Ok(());
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;

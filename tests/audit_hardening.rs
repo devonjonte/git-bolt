@@ -1,0 +1,331 @@
+//! Causal regression tests pinning audit findings M3, M6, M7, and M9 (Faults A, E, H).
+
+include!("../tools/require_nextest.rs");
+
+use git_bolt::canonical::ContextKeys;
+use git_bolt::chain::{AncestryCoverage, CommitmentStatus, add_blake3_headers_to_commit, inspect_commit_chain, parse_commit, verify_commit_chain};
+use git_bolt::git::{GitRepo, ObjKind};
+use git_bolt::hex::{decode_lower_hex, to_hex};
+use git_bolt::hooks::{RefTarget, RefUpdate, verify_ref_batch};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("git-bolt-audit-{}-{}-{n}", std::process::id(), label));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn git_bolt_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_git-bolt"))
+}
+
+fn run_git_raw(cwd: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap()
+}
+
+fn run_git(cwd: &Path, home: &Path, args: &[&str]) -> Output {
+    let out = run_git_raw(cwd, home, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+        cwd.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn run_bolt_raw(cwd: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(git_bolt_bin())
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+/// M3: Even under `bolt.missing = ignore`, a tampered carrying commit landing
+/// directly onto a local branch (`refs/heads/*`) MUST be caught and rejected!
+#[test]
+fn m3_tampered_carrying_commit_on_local_branch_is_rejected_under_ignore() {
+    let root = temp_dir("m3");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("f.txt"), "honest\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "f.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "good"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let head = repo.rev_parse("HEAD").unwrap();
+    let good_carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
+    let (_, good_raw) = repo.read_object(&good_carrying).unwrap();
+    let good_parsed = parse_commit(good_raw.clone()).unwrap();
+
+    // Forge a different tree and splice it into `good_carrying`, updating `tree` AND the
+    // `bolt-tree`'s SHA-1 slot while keeping the old `bolt-tree` BLAKE3 digest (a true carrying forgery)!
+    let evil_blob = repo.hash_object_write(ObjKind::Blob, b"EVIL\n").unwrap();
+    let mut evil_tree = Vec::new();
+    evil_tree.extend_from_slice(b"100644 f.txt\0");
+    evil_tree.extend_from_slice(&evil_blob);
+    let evil_tree_oid = repo.hash_object_write(ObjKind::Tree, &evil_tree).unwrap();
+
+    let forged_raw = String::from_utf8(good_raw).unwrap().replace(&to_hex(&good_parsed.tree), &to_hex(&evil_tree_oid));
+    let forged_oid = repo.hash_object_write(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
+
+    // Under default `bolt.missing = ignore`, updating local branch `refs/heads/tampered`
+    // to `forged_oid` MUST fail closed, while updating `refs/heads/plain` to plain `head` succeeds!
+    let bad_updates = vec![RefUpdate { refname: "refs/heads/tampered".into(), target: RefTarget::Object(forged_oid) }];
+    let err = verify_ref_batch(&mut repo, &bad_updates).expect_err("M3: tampered carrying commit on local branch MUST fail under bolt.missing=ignore");
+    assert!(err.contains("bolt-tree mismatch"), "unexpected error: {err}");
+
+    let plain_updates = vec![RefUpdate { refname: "refs/heads/plain".into(), target: RefTarget::Object(head) }];
+    verify_ref_batch(&mut repo, &plain_updates).expect("plain local branch update must stay fast/accepted under bolt.missing=ignore");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// M6: Mixed shallow history (`sam 1 (plain) -> sam 2 (plain, shallow graft) -> maya 3 (carrying)`):
+/// `inspect_commit_chain` / `check` / `fsck` succeed with `ShallowBoundary` when shallow is allowed,
+/// and fail closed under `--no-shallow`!
+#[test]
+fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallow() {
+    let root = temp_dir("m6");
+    let home = root.join("home");
+    let mixed = root.join("mixed");
+    let shallow = root.join("shallow");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&mixed).unwrap();
+    fs::create_dir_all(&shallow).unwrap();
+
+    run_git(&mixed, &home, &["init", "-b", "main"]);
+    fs::write(mixed.join("f.txt"), "sam 1\n").unwrap();
+    run_git(&mixed, &home, &["add", "f.txt"]);
+    run_git(&mixed, &home, &["commit", "-m", "sam 1"]);
+    fs::write(mixed.join("f.txt"), "sam 2\n").unwrap();
+    run_git(&mixed, &home, &["add", "f.txt"]);
+    run_git(&mixed, &home, &["commit", "-m", "sam 2"]);
+    let sam2_hex = String::from_utf8_lossy(&run_git(&mixed, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let sam2_oid = decode_lower_hex::<20>(&sam2_hex).unwrap();
+
+    // Commit 3 ("maya 3") carries valid `bolt-*` headers on top of plain `sam 2`.
+    fs::write(mixed.join("f.txt"), "maya 3\n").unwrap();
+    run_git(&mixed, &home, &["add", "f.txt"]);
+    run_git(&mixed, &home, &["commit", "-m", "maya 3"]);
+    {
+        let mut r = GitRepo::open(Some(&mixed)).unwrap();
+        let h = r.rev_parse("HEAD").unwrap();
+        let stamped = add_blake3_headers_to_commit(&mut r, &h).unwrap();
+        run_git(&mixed, &home, &["update-ref", "refs/heads/main", &to_hex(&stamped)]);
+    }
+
+    // Fetch `--depth=2` so `maya 3` (carrying) and `sam 2` (plain shallow graft) are present,
+    // while `sam 1` is absent from `shallow`'s object store!
+    run_git(&shallow, &home, &["init", "-b", "main"]);
+    let file_mixed = format!("file://{}", mixed.display());
+    run_git(&shallow, &home, &["fetch", "-q", "--depth=2", &file_mixed, "main:refs/remotes/origin/main"]);
+
+    let mut sh_repo = GitRepo::open(Some(&shallow)).unwrap();
+    let ctx = ContextKeys::new();
+    let tip = sh_repo.rev_parse("refs/remotes/origin/main").unwrap();
+
+    let rep = inspect_commit_chain(&mut sh_repo, &ctx, &tip, None, true, true).expect("M6: shallow inspection must not fail with StoreError");
+    assert_eq!(rep.status, CommitmentStatus::Verified, "maya 3 itself must verify cleanly");
+    assert!(rep.shallow_boundary_hit, "M6: shallow_boundary_hit must be true");
+    assert_eq!(rep.ancestry, AncestryCoverage::ShallowBoundary { grafts: vec![sam2_oid] }, "M6: ancestry must report sam2 shallow graft");
+
+    // `--no-shallow` (`allow_shallow = false`) MUST still fail closed!
+    let strict_res = inspect_commit_chain(&mut sh_repo, &ctx, &tip, None, false, true);
+    assert!(strict_res.is_err(), "M6: allow_shallow=false must still reject truncated plain ancestor");
+
+    // CLI `git bolt check` (default shallow-allowed) and `git bolt fsck` must pass,
+    // while `git bolt check --no-shallow` must fail!
+    let chk_ok = run_bolt_raw(&shallow, &home, &["check", "refs/remotes/origin/main"]);
+    assert!(chk_ok.status.success(), "M6: git bolt check must succeed: {}", String::from_utf8_lossy(&chk_ok.stderr));
+    let chk_no_sh = run_bolt_raw(&shallow, &home, &["check", "--no-shallow", "refs/remotes/origin/main"]);
+    assert!(!chk_no_sh.status.success(), "M6: git bolt check --no-shallow must fail");
+    let fsck_ok = run_bolt_raw(&shallow, &home, &["fsck"]);
+    assert!(fsck_ok.status.success(), "M6: git bolt fsck must succeed on mixed shallow clone: {}", String::from_utf8_lossy(&fsck_ok.stderr));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// M7: Global hooks (`__hook-reference-transaction` and `__hook-post-commit`) stand
+/// aside cleanly inside a Git SHA-256 repository instead of aborting on 64-hex OIDs!
+#[test]
+fn m7_hooks_stand_aside_cleanly_in_sha256_repo() {
+    let root = temp_dir("m7");
+    let home = root.join("home");
+    let sha256_repo = root.join("sha256");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&sha256_repo).unwrap();
+
+    run_git(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
+    fs::write(sha256_repo.join("a.txt"), "sha256\n").unwrap();
+    run_git(&sha256_repo, &home, &["add", "a.txt"]);
+    run_git(&sha256_repo, &home, &["commit", "-m", "initial sha256"]);
+    let head64 = String::from_utf8_lossy(&run_git(&sha256_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_eq!(head64.len(), 64);
+
+    // Invoke `__hook-reference-transaction prepared` with real 64-hex SHA-256 OIDs!
+    let zeros64 = "0".repeat(64);
+    let mut child = Command::new(git_bolt_bin())
+        .args(["__hook-reference-transaction", "prepared"])
+        .current_dir(&sha256_repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(format!("{zeros64} {head64} refs/heads/main\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "M7: reference-transaction hook must stand aside on SHA-256 repo: {}", String::from_utf8_lossy(&out.stderr));
+
+    let pc = run_bolt_raw(&sha256_repo, &home, &["__hook-post-commit"]);
+    assert!(pc.status.success(), "M7: post-commit hook must stand aside on SHA-256 repo: {}", String::from_utf8_lossy(&pc.stderr));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// M9 (Fault A + Fault E):
+/// - Fault A: Tampering a carrying ancestor's tree below an honestly-linked carrying tip
+///   (whose `bolt-parent` STILL matches the ancestor's claimed digest!) MUST be caught.
+/// - Fault E: Updating `refs/heads/main` in a **bare** repository MUST enforce `bolt.missing=error`
+///   and reject plain/tampered pushes (never treated as a local working-tree branch).
+#[test]
+fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
+    let root = temp_dir("m9");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    let bare_dir = root.join("bare.git");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&bare_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let ctx = ContextKeys::new();
+    let c1_plain = repo.rev_parse("HEAD").unwrap();
+    let c1_carrying = add_blake3_headers_to_commit(&mut repo, &c1_plain).unwrap();
+    let (_, c1_raw) = repo.read_object(&c1_carrying).unwrap();
+    let c1_parsed = parse_commit(c1_raw.clone()).unwrap();
+
+    // Fault A: Forge `c1_forged` by swapping its tree (and updating `bolt-tree`'s SHA-1 slot so
+    // it remains `CommitClass::Carrying`, keeping the same claimed `bolt-tree` BLAKE3 digest!).
+    // Then build carrying `c2` whose `bolt-parent` honestly matches `c1_forged`'s claimed digest —
+    // ONLY walking into `c1_forged` catches the forgery!
+    let evil_blob = repo.hash_object_write(ObjKind::Blob, b"TAMPERED_ANCESTOR\n").unwrap();
+    let mut evil_tree = Vec::new();
+    evil_tree.extend_from_slice(b"100644 a.txt\0");
+    evil_tree.extend_from_slice(&evil_blob);
+    let evil_tree_oid = repo.hash_object_write(ObjKind::Tree, &evil_tree).unwrap();
+    let c1_forged_raw = String::from_utf8(c1_raw).unwrap().replace(&to_hex(&c1_parsed.tree), &to_hex(&evil_tree_oid));
+    let c1_forged = repo.hash_object_write(ObjKind::Commit, c1_forged_raw.as_bytes()).unwrap();
+
+    let c2_plain_raw = format!(
+        "tree {}\nparent {}\nauthor Test <test@example.com> 1700000010 +0000\ncommitter Test <test@example.com> 1700000010 +0000\n\nc2 child\n",
+        to_hex(&c1_parsed.tree),
+        to_hex(&c1_forged)
+    );
+    let c2_plain = repo.hash_object_write(ObjKind::Commit, c2_plain_raw.as_bytes()).unwrap();
+    let c2_carrying = add_blake3_headers_to_commit(&mut repo, &c2_plain).unwrap();
+
+    let err = verify_commit_chain(&mut repo, &ctx, &c2_carrying, None, true, true).expect_err("Fault A: tampered tree on carrying ancestor MUST be caught");
+    assert!(err.message.contains("bolt-tree mismatch"), "expected ancestor bolt-tree mismatch, got: {}", err.message);
+
+    // Fault E: In a bare repository with `bolt.missing = error`, updating `refs/heads/main` to a
+    // plain commit MUST be rejected (bare `refs/heads/*` is NOT a local operational ref!).
+    run_git(&bare_dir, &home, &["init", "--bare", "-b", "main"]);
+    run_git(&bare_dir, &home, &["config", "bolt.missing", "error"]);
+    run_git(&repo_dir, &home, &["push", "-q", bare_dir.to_str().unwrap(), &format!("{}:refs/heads/tmp", to_hex(&c1_plain))]);
+    let mut bare_repo = GitRepo::open(Some(&bare_dir)).unwrap();
+    let bare_updates = vec![RefUpdate { refname: "refs/heads/main".into(), target: RefTarget::Object(c1_plain) }];
+    let bare_err = verify_ref_batch(&mut bare_repo, &bare_updates).expect_err("Fault E: bare repo refs/heads/* must enforce bolt.missing=error");
+    assert!(bare_err.contains("bolt.missing=error"), "unexpected bare repo error: {bare_err}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// M9 (Fault H): `__hook-post-merge` stamps a true non-FF merge commit (2 parents),
+/// and leaves a fast-forward merge untouched!
+#[test]
+fn m9_post_merge_stamps_true_merge_and_leaves_ff_untouched() {
+    let root = temp_dir("m9-merge");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "base.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "base"]);
+
+    // Side branch for true 2-parent merge.
+    run_git(&repo_dir, &home, &["checkout", "-q", "-b", "side"]);
+    fs::write(repo_dir.join("side.txt"), "side\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "side.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "side"]);
+
+    run_git(&repo_dir, &home, &["checkout", "-q", "main"]);
+    fs::write(repo_dir.join("main.txt"), "main\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "main.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "main diverge"]);
+
+    // True non-FF merge: invoking `__hook-post-merge 0` MUST stamp `bolt-tree` + 2 `bolt-parent` headers!
+    run_git(&repo_dir, &home, &["merge", "--no-ff", "-m", "merge side", "side"]);
+    let before_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let pm = run_bolt_raw(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert!(pm.status.success(), "post-merge failed: {}", String::from_utf8_lossy(&pm.stderr));
+    let after_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(before_merge, after_merge, "Fault H: post-merge must stamp a true 2-parent merge commit");
+    let raw_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["cat-file", "commit", "HEAD"]).stdout).into_owned();
+    assert!(raw_merge.contains("bolt-tree blake3 "), "merged commit must carry bolt-tree");
+    assert_eq!(raw_merge.matches("bolt-parent blake3 ").count(), 2, "merged commit must carry 2 bolt-parent headers");
+
+    // Fast-forward merge onto a branch pointing at an unstamped ancestor: `__hook-post-merge 0` must NOT rewrite HEAD!
+    run_git(&repo_dir, &home, &["checkout", "-q", "-b", "ff-src"]);
+    fs::write(repo_dir.join("ff.txt"), "ff\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "ff.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "plain ff tip"]);
+    run_git(&repo_dir, &home, &["checkout", "-q", "main"]);
+    run_git(&repo_dir, &home, &["merge", "--ff-only", "ff-src"]);
+    let ff_before = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let pm_ff = run_bolt_raw(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert!(pm_ff.status.success(), "post-merge on ff failed: {}", String::from_utf8_lossy(&pm_ff.stderr));
+    let ff_after = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_eq!(ff_before, ff_after, "Fault H: fast-forward merge must NOT rewrite HEAD");
+
+    let _ = fs::remove_dir_all(&root);
+}
