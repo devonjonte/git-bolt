@@ -1,3 +1,4 @@
 /target
+/dist
 tools/__pycache__/
 *.pyc

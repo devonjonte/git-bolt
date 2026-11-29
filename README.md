@@ -46,7 +46,10 @@ If Maya and Dana later want stricter guarantees — rejecting headerless commits
 Prerequisites:
 
 - Rust stable toolchain (edition 2024)
-- Git 2.56 or newer (for native `[hook]` config entries)
+- **Git 2.56 or newer** (for native `[hook]` config entries, which let `git-bolt` run alongside any existing `core.hooksPath` or hook manager such as Husky or pre-commit without overwriting them):
+  - **macOS:** stock Apple Git may be `< 2.56`; install Homebrew Git (`brew install git`) and ensure `/opt/homebrew/bin` precedes `/usr/bin` on `PATH`.
+  - **Linux:** if your distro ships Git `< 2.56`, install Git 2.56+ from a current package repository or build a SHA-256-verified `git-2.56.x` tarball into `~/.local` (`make -j4 prefix=$HOME/.local NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 install`).
+  - **Git `< 2.56` workaround:** `git bolt enable` intentionally requires Git 2.56+ rather than rewriting `core.hooksPath`; if you cannot upgrade Git yet, you can still invoke `git-bolt __hook-post-commit`, `__hook-post-merge`, `__hook-post-rewrite`, and `__hook-reference-transaction` directly from your existing hook runner.
 - Platforms tested: macOS (Apple Silicon) and Linux (`x86_64`). Windows is untested.
 
 Build and install from a local checkout:
