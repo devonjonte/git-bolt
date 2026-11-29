@@ -251,14 +251,19 @@ def run_targeted_tests(work_dir, test_names, run_doctests, target_dir):
             total_run += ran
             if ran == 0:
                 return "NO_TESTS_MATCHED", 0, "\n".join(combined_out)
-            if failed > 0 or r.returncode == 100:
+            if failed > 0:
                 outcome = "RUNTIME_FAIL"
+            elif r.returncode != 0:
+                return "INFRA_ERROR", 0, "\n".join(combined_out)
         elif r.returncode != 0:
             if "error[E" in txt or "could not compile" in txt or "aborting due to" in txt:
                 return "COMPILE_ERROR", 0, "\n".join(combined_out)
             if "0 tests run" in txt:
                 return "NO_TESTS_MATCHED", 0, "\n".join(combined_out)
-            return "RUNTIME_FAIL", 0, "\n".join(combined_out)
+            # M10: A non-zero exit with no parsed test-failure summary (e.g. Cargo.lock
+            # mismatch, missing tool, or runner crash before tests ran) is an INFRA_ERROR,
+            # NEVER a semantic RUNTIME_FAIL witness.
+            return "INFRA_ERROR", 0, "\n".join(combined_out)
         else:
             if "0 tests run" in txt:
                 return "NO_TESTS_MATCHED", 0, "\n".join(combined_out)
@@ -372,6 +377,11 @@ def check_causal(repo, base, head, mode, target_dir):
             if base_outcome == "RUNTIME_FAIL":
                 verdict["ok"] = True
                 verdict["reason"] = f"Causal RED->GREEN confirmed ({len(test_names)} test(s) failed at runtime on {base} and passed on {head})."
+            elif base_outcome == "INFRA_ERROR":
+                verdict["ok"] = False
+                verdict["reason"] = (
+                    f"BASE + test_diff hit an infrastructure error before running targeted tests (not a semantic RED witness).\n{base_log[-800:]}"
+                )
             elif base_outcome == "COMPILE_ERROR":
                 verdict["ok"] = False
                 verdict["reason"] = (

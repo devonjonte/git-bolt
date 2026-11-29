@@ -692,6 +692,44 @@ fn ancestry_from_grafts(grafts: &BTreeSet<Oid>) -> AncestryCoverage {
     if grafts.is_empty() { AncestryCoverage::CompleteToRoots } else { AncestryCoverage::ShallowBoundary { grafts: grafts.iter().copied().collect() } }
 }
 
+/// Detect whether walking plain (non-carrying) ancestors from `start_oid`
+/// terminates strictly at `.git/shallow` graft(s) whose parent object(s) are
+/// missing from the shallow object store (M6: mixed Maya-on-Sam shallow clones).
+/// Returns `Ok(grafts)` (non-empty) ONLY when every missing object encountered
+/// is a parent of a recorded `.git/shallow` graft commit; if any non-graft
+/// object is missing, returns `Err(StoreError)` so corrupt stores still fail closed.
+fn plain_shallow_grafts(repo: &mut GitRepo, start_oid: &Oid) -> Result<Vec<Oid>, StoreError> {
+    if repo.shallow.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut grafts = BTreeSet::new();
+    let mut stack = vec![*start_oid];
+    let mut seen = HashSet::new();
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let (kind, raw) = repo.read_object(&oid)?;
+        if kind != ObjKind::Commit {
+            continue;
+        }
+        let Ok(parsed) = parse_commit(raw) else {
+            continue;
+        };
+        if matches!(parsed.class, CommitClass::Carrying { .. }) {
+            continue;
+        }
+        if repo.shallow.contains(&oid) {
+            grafts.insert(oid);
+            continue;
+        }
+        for p in parsed.parents {
+            stack.push(p);
+        }
+    }
+    Ok(grafts.into_iter().collect())
+}
+
 fn store_err_from_chain(e: ChainError) -> Result<ChainError, StoreError> {
     match e.kind {
         ChainErrorKind::Incomplete => Err(StoreError { kind: StoreErrorKind::Missing, message: e.message }),
@@ -812,6 +850,7 @@ pub fn inspect_commit_chain_in_session(
         unknown_companion_algorithms: Vec<String>,
         parents: Vec<Oid>,
         is_graft: bool,
+        extra_shallow_grafts: Vec<Oid>,
         tip_submodules: SubmoduleCoverage,
     }
 
@@ -824,6 +863,7 @@ pub fn inspect_commit_chain_in_session(
         if let Some(pending) = pending_opt {
             active.remove(&oid);
             let mut reachable_grafts = BTreeSet::new();
+            reachable_grafts.extend(pending.extra_shallow_grafts.iter().copied());
             if pending.is_graft {
                 reachable_grafts.insert(oid);
             } else {
@@ -880,6 +920,7 @@ pub fn inspect_commit_chain_in_session(
             }
         };
         let is_graft = allow_shallow && repo.shallow.contains(&oid);
+        let mut extra_shallow_grafts: Vec<Oid> = Vec::new();
 
         let (commit_status, unknown_companions, tip_submodules) = match &parsed.class {
             CommitClass::Carrying { expected_tree, expected_parents, gitlinks } => {
@@ -913,6 +954,16 @@ pub fn inspect_commit_chain_in_session(
                         let actual_p = match compute_commit_digest(repo, ctx, p_oid, &mut session.cache) {
                             Ok(d) => d,
                             Err(e) => {
+                                // M6: If a plain parent's history is truncated strictly at a `.git/shallow`
+                                // boundary and shallow verification is allowed, record the shallow graft(s)
+                                // honestly in `AncestryCoverage` rather than aborting with `missing git object`.
+                                if allow_shallow && e.kind == ChainErrorKind::Incomplete {
+                                    let grafts = plain_shallow_grafts(repo, p_oid)?;
+                                    if !grafts.is_empty() {
+                                        extra_shallow_grafts.extend(grafts);
+                                        continue;
+                                    }
+                                }
                                 let ce = store_err_from_chain(e)?;
                                 return Ok(fail_report(status_from_non_store_err(ce), tip_unknown_cache, carrying_commits, plain_commits));
                             }
@@ -958,7 +1009,14 @@ pub fn inspect_commit_chain_in_session(
         let parents_to_visit = parsed.parents.clone();
         stack.push((
             oid,
-            Some(Pending { status: commit_status, unknown_companion_algorithms: unknown_companions, parents: parsed.parents, is_graft, tip_submodules }),
+            Some(Pending {
+                status: commit_status,
+                unknown_companion_algorithms: unknown_companions,
+                parents: parsed.parents,
+                is_graft,
+                extra_shallow_grafts,
+                tip_submodules,
+            }),
         ));
         if !is_graft {
             for p_oid in parents_to_visit.into_iter().rev() {
@@ -978,8 +1036,12 @@ pub fn inspect_commit_chain_in_session(
         match compute_commit_digest(repo, ctx, tip, &mut session.cache) {
             Ok(d) => Some(d),
             Err(e) => {
-                let ce = store_err_from_chain(e)?;
-                return Ok(fail_report(status_from_non_store_err(ce), tip_info.unknown_companion_algorithms, carrying_commits, plain_commits));
+                if allow_shallow && expected_digest.is_none() && e.kind == ChainErrorKind::Incomplete && !plain_shallow_grafts(repo, tip)?.is_empty() {
+                    None
+                } else {
+                    let ce = store_err_from_chain(e)?;
+                    return Ok(fail_report(status_from_non_store_err(ce), tip_info.unknown_companion_algorithms, carrying_commits, plain_commits));
+                }
             }
         }
     } else {
