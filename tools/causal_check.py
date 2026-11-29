@@ -281,8 +281,10 @@ def run_targeted_tests(work_dir, test_names, run_doctests, target_dir):
     return outcome, total_run, "\n".join(combined_out)
 
 
-def infer_mode(repo, head):
-    msg = run(["git", "log", "-1", "--format=%B", head], repo).stdout
+def infer_mode(repo, base, head):
+    # Inspect commits in base..head so GitHub's synthetic PR merge commit at HEAD
+    # does not mask a `Causal-Mode:` trailer on the PR branch commits.
+    msg = run(["git", "log", "--format=%B", f"{base}..{head}"], repo).stdout
     m = TRAILER_RE.search(msg)
     return m.group(1).lower() if m else "fix"
 
@@ -304,6 +306,14 @@ def check_causal(repo, base, head, mode, target_dir):
         "reason": "",
         "elapsed_s": 0.0,
     }
+
+    if not test_patch.strip() and not code_files:
+        verdict["base_outcome"] = "SKIPPED"
+        verdict["head_outcome"] = "SKIPPED"
+        verdict["ok"] = True
+        verdict["reason"] = "No Rust source or test changes in range (docs/manifests/tools-only commit)."
+        verdict["elapsed_s"] = round(time.perf_counter() - t0, 2)
+        return verdict
 
     if mode in ("refactor", "perf") and not test_patch.strip():
         verdict["base_outcome"] = "SKIPPED_NO_TEST_DIFF"
@@ -394,7 +404,7 @@ def main():
     args = ap.parse_args()
 
     repo = os.path.abspath(args.repo)
-    mode = args.mode or infer_mode(repo, args.head)
+    mode = args.mode or infer_mode(repo, args.base, args.head)
     target_dir = args.target_dir or os.path.join(repo, "target", "causal")
 
     verdict = check_causal(repo, args.base, args.head, mode, target_dir)
