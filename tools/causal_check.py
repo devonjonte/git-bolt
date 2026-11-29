@@ -282,11 +282,23 @@ def run_targeted_tests(work_dir, test_names, run_doctests, target_dir):
 
 
 def infer_mode(repo, base, head):
-    # Inspect commits in base..head so GitHub's synthetic PR merge commit at HEAD
-    # does not mask a `Causal-Mode:` trailer on the PR branch commits.
-    msg = run(["git", "log", "--format=%B", f"{base}..{head}"], repo).stdout
-    m = TRAILER_RE.search(msg)
-    return m.group(1).lower() if m else "fix"
+    # Inspect non-merge commits in base..head so GitHub's synthetic PR merge commit
+    # at HEAD does not hide trailers, while a trailing refactor/perf commit cannot
+    # weaken an earlier fix/api commit in the same PR (strictest mode wins).
+    raw = run(["git", "log", "--no-merges", "--format=%B%x00", f"{base}..{head}"], repo).stdout
+    commits = [c for c in raw.split("\x00") if c.strip()]
+    if not commits:
+        msg = run(["git", "log", "-1", "--format=%B", head], repo).stdout
+        m = TRAILER_RE.search(msg)
+        return m.group(1).lower() if m else "fix"
+    rank = {"refactor": 0, "perf": 1, "api": 2, "fix": 3}
+    best = "refactor"
+    for c in commits:
+        m = TRAILER_RE.search(c)
+        mode = m.group(1).lower() if m else "fix"
+        if rank[mode] > rank[best]:
+            best = mode
+    return best
 
 
 def check_causal(repo, base, head, mode, target_dir):
