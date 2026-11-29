@@ -54,7 +54,7 @@ Appending `+blake3-<64-lowercase-hex>` to any branch or tag name (such as `refs/
 
 BLAKE3 proves that nobody substituted a different file, directory, or parent commit under an ID, but it does not prove *who* authored a commit.
 
-For post-quantum hash-based author authentication alongside BLAKE3 integrity, the companion tool [git-signet](https://github.com/jasonhadler25/git-signet) uses `BLINCS-48-X` signet identities (`.blincs-<52>`) that bind refs or repositories to an author's signing identity without relying on SHA-1 or classical elliptic curves.
+For post-quantum hash-based author authentication alongside BLAKE3 integrity, the companion tool [git-signet](https://github.com/servil-software-factory/git-signet) uses `BLINCS-48-X` signet identities (`.blincs-<52>`) that bind refs or repositories to an author's signing identity without relying on SHA-1 or classical elliptic curves.
 
 `git-bolt` and `git-signet` compose cleanly:
 

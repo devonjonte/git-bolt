@@ -3,7 +3,7 @@ name = "git-bolt"
 version = "0.5.0"
 edition = "2024"
 description = "git-bolt: transparent BLAKE3 integrity overlay for Git (pre-1.0 experimental)"
-repository = "https://github.com/jasonhadler25/git-bolt"
+repository = "https://github.com/servil-software-factory/git-bolt"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "README.md"
 

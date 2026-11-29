@@ -39,4 +39,4 @@ Verification builds a fresh, memory-only digest map on each invocation so an att
 git-bolt provides collision-resistant content integrity (BLAKE3), not author signatures:
 
 - Knowing a commit's BLAKE3 ID guarantees that nobody can substitute different files or history under that ID. It does not prove who wrote the commit.
-- For post-quantum or classical author signing alongside BLAKE3 integrity, use an external signing tool (such as GPG, SSH commit signing, or [git-signet](https://github.com/jasonhadler25/git-signet)); see [ADVANCED.md](ADVANCED.md) and those tools' documentation for details.
+- For post-quantum or classical author signing alongside BLAKE3 integrity, use an external signing tool (such as GPG, SSH commit signing, or [git-signet](https://github.com/servil-software-factory/git-signet)); see [ADVANCED.md](ADVANCED.md) and those tools' documentation for details.
