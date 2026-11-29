@@ -1,0 +1,4 @@
+# Exact toolchain version used to package reproducible git-bolt crate releases.
+# tools/crates-release.sh refuses to package with a different rustc/cargo so
+# anyone repackaging a tagged release commit obtains byte-identical .crate bytes.
+rustc 1.99.1
