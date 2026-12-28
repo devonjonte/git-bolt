@@ -25,8 +25,8 @@ This can be a mistake, like a tag that somebody has moved, or damaged data, or a
 
 **You have not lost anything.** If a hook has stopped Git, the branch or tag was not written, and you can go on working in this clone. (`git status` shows whether a command like `git rebase` has stopped halfway.) Only four things are important now:
 
-- **Do not use `FETCH_HEAD`,** for example in `git merge FETCH_HEAD`. After `git fetch` was refused, it still names the commits that were refused. (`git bolt fetch` deletes it.)
-- **Do not run `git gc --prune=now`.** It would delete the objects that were fetched and refused. Git normally keeps them for two weeks.
+- **Do not use `FETCH_HEAD`,** for example in `git merge FETCH_HEAD`. After `git fetch` was refused, it still names the commits that were refused. (`git bolt fetch` deletes it and discards its quarantined incoming objects, so rejected objects do not enter `.git/objects`.)
+- **Do not run `git gc --prune=now` before preserving evidence.** After plain `git fetch` is refused, the refused objects stay dangling in `.git/objects` for two weeks; `git gc --prune=now --no-cruft` removes them once you have copied anything you need to keep. (`git bolt fetch` keeps them out of `.git/objects` automatically while still saving copies of the wrong objects in `.git/bolt-evidence/`.)
 - **Leave the copies where they are.** The message says where `git-bolt` has put copies of the objects that are wrong.
 - **If you think it could be an attack, copy everything first,** from the directory above it: `cp -a library library.copy`.
 
@@ -255,7 +255,7 @@ With `git bolt enable` or `git bolt fetch`, Git does not write a branch or a tag
 - **From duplicate objects under one ID:** before reading objects, it checks every pack index, loose object directory and alternate for IDs that appear more than once, reads each copy in isolation (even when both are in the same pack), and refuses the repository with exit code 2 if any copies differ, keeping both copies as evidence.
 - **From files in a pull request:** workflow files name GitHub Actions by `owner/name@<id>` (fetched from GitHub unless remapped with `--map` or `--github-base`), while `.bolt/policy` and `.bolt/pins.lock` accept explicit host-neutral repository URLs (`https://`, `http://`, `ssh://`, `git://`, `file://`). When verifying an unreviewed pull request, inspect changes to `.bolt/` first or pass `--policy` and `--lockfile` from a reviewed base commit so the pull request cannot redirect fetches. If `git-bolt` does not understand a workflow, it reports an error instead of skipping it.
 - **From old results:** the hooks remember what they have verified, along with the size and timestamps of each file in `.git/objects`. If any of these files has changed, the hooks start over. The commands that you type verify everything from the raw objects, except that `git bolt fetch` builds on what the hooks already verified before the fetch.
-- **From what it fetches:** `git-bolt` puts actions in a temporary directory that only you can read and deletes the directory afterwards. No hooks of the fetched action run there, and nothing in an action is run.
+- **From what it fetches:** `git bolt fetch` receives incoming objects in a temporary quarantine directory inside `.git` and moves them into `.git/objects` only after verification succeeds (deleting the quarantine directory on refusal, while still saving copies of any wrong objects in `.git/bolt-evidence/`). For actions, `git-bolt` puts each fetched action in a temporary directory that only you can read and deletes it afterwards; no hooks of the fetched action run there, and nothing in an action is run.
 
 ## What it keeps in a repository
 

@@ -226,7 +226,11 @@ pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
     pub(crate) fn create(what_for: &str) -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("git-bolt-{what_for}-{}", unique()));
+        Self::create_in(&std::env::temp_dir(), what_for)
+    }
+
+    pub(crate) fn create_in(parent: &Path, what_for: &str) -> Result<Self, String> {
+        let dir = parent.join(format!("git-bolt-{what_for}-{}", unique()));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

@@ -351,8 +351,11 @@ impl Drop for BatchProc {
 }
 
 impl BatchProc {
-    fn spawn(real_git: &Path, git_dir: &Path) -> Result<Self, StoreError> {
+    fn spawn(real_git: &Path, git_dir: &Path, quarantine: Option<(&Path, &Path)>) -> Result<Self, StoreError> {
         let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
+        if let Some((q, real_objects)) = quarantine {
+            apply_quarantine_env(&mut cmd, q, real_objects);
+        }
         cmd.args(["cat-file", "--batch-command"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| StoreError::failed(format!("spawn git cat-file --batch-command: {e}")))?;
         let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?);
@@ -386,10 +389,62 @@ pub struct GitRepo {
     /// Where it was looked for, if that is not the current directory.
     dir: Option<PathBuf>,
     pub shallow: HashSet<GitOid>,
+    /// Temporary incoming object directory used by `git bolt fetch` before verified objects move into `objects/`.
+    quarantine: Option<PathBuf>,
     batch: Option<BatchProc>,
     partial_clone: Cell<Option<bool>>,
     /// The objects of which there are different ones with the same ID. They are looked for before the first one is read.
     unequal: OnceCell<Result<BTreeMap<GitOid, Unequal>, String>>,
+}
+
+/// Formats one directory path for `GIT_ALTERNATE_OBJECT_DIRECTORIES`, quoting C-style if it contains a separator or quote.
+pub(crate) fn format_alternate_object_dir(dir: &Path) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = dir.as_os_str().as_bytes();
+        if !bytes.iter().any(|&b| matches!(b, b':' | b'"' | b'\\' | b'\n' | b'\r')) {
+            return dir.as_os_str().to_os_string();
+        }
+        let mut out = Vec::with_capacity(bytes.len() + 4);
+        out.push(b'"');
+        for &b in bytes {
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                _ => out.push(b),
+            }
+        }
+        out.push(b'"');
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        let s = dir.to_string_lossy();
+        if !s.contains([';', '"', '\n', '\r']) {
+            return dir.as_os_str().to_os_string();
+        }
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        OsString::from(out)
+    }
+}
+
+/// Configures a scrubbed Git command to read newly fetched objects from `quarantine` and existing objects from `real_objects`.
+pub(crate) fn apply_quarantine_env(cmd: &mut Command, quarantine: &Path, real_objects: &Path) {
+    cmd.env("GIT_OBJECT_DIRECTORY", quarantine).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", format_alternate_object_dir(real_objects));
 }
 
 /// A `git` command for one repository. Every call of Git goes through here: no variable that is set leads
@@ -468,10 +523,22 @@ impl GitRepo {
             object_format,
             dir: dir.map(Path::to_path_buf),
             shallow,
+            quarantine: None,
             batch: None,
             partial_clone: Cell::new(None),
             unequal: OnceCell::new(),
         })
+    }
+
+    /// Reads newly fetched objects from `quarantine` while keeping `common_dir/objects` as the alternate store.
+    pub(crate) fn set_quarantine(&mut self, quarantine: Option<PathBuf>) {
+        self.quarantine = quarantine;
+        self.reset_batch();
+    }
+
+    /// Whether this repository handle is reading objects from a fetch quarantine directory.
+    pub(crate) fn has_quarantine(&self) -> bool {
+        self.quarantine.is_some()
     }
 
     /// Reads the objects anew from here on, since the packs can be other ones by now.
@@ -498,21 +565,35 @@ impl GitRepo {
         let _ = self.unequal.set(Ok(BTreeMap::new()));
     }
 
-    /// Where Git reads objects from: in this repository, and in others that it borrows from.
+    /// Where Git reads objects from: the fetch quarantine if active, this repository, and others that it borrows from.
     pub(crate) fn object_dirs(&self) -> Result<Vec<PathBuf>, String> {
         let own = self.common_dir.join("objects");
-        if !own.join("info/alternates").exists() {
-            return Ok(vec![own]);
+        let mut dirs = Vec::new();
+        if let Some(q) = &self.quarantine {
+            dirs.push(q.clone());
         }
-        let out = self.run_output(["-c", "core.quotePath=false", "count-objects", "-v"])?;
+        dirs.push(own.clone());
+        if !own.join("info/alternates").exists() {
+            return Ok(dirs);
+        }
+        let out = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir))
+            .args(["-c", "core.quotePath=false", "count-objects", "-v"])
+            .output()
+            .map_err(|e| format!("run git: {e}"))?;
         if !out.status.success() {
             return Err(git_failure("git count-objects failed", &out));
         }
-        let others = out.stdout.split(|&b| b == b'\n').filter_map(|line| line.strip_prefix(b"alternate: ")).map(|path| match path {
-            [b'"', ..] => Err(format!("git-bolt cannot use a repository that borrows objects from one with such a path: {}", String::from_utf8_lossy(path))),
-            _ => os_string(chomp_git_path_eol(path)).map(PathBuf::from),
-        });
-        std::iter::once(Ok(own)).chain(others).collect()
+        for line in out.stdout.split(|&b| b == b'\n') {
+            let Some(path) = line.strip_prefix(b"alternate: ") else { continue };
+            let dir = match path {
+                [b'"', ..] => {
+                    return Err(format!("git-bolt cannot use a repository that borrows objects from one with such a path: {}", String::from_utf8_lossy(path)));
+                }
+                _ => os_string(chomp_git_path_eol(path)).map(PathBuf::from)?,
+            };
+            dirs.push(dir);
+        }
+        Ok(dirs)
     }
 
     /// Return whether `oid` is an active shallow graft in this repository.
@@ -540,7 +621,12 @@ impl GitRepo {
     }
 
     pub fn cmd(&self) -> Command {
-        scrubbed_git_cmd(&self.real_git, Some(&self.git_dir))
+        let mut cmd = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir));
+        if let Some(q) = &self.quarantine {
+            let real_objects = self.common_dir.join("objects");
+            apply_quarantine_env(&mut cmd, q, &real_objects);
+        }
+        cmd
     }
 
     pub fn run_output<I, S>(&self, args: I) -> Result<Output, String>
@@ -727,7 +813,11 @@ impl GitRepo {
         }
         let mut proc = match self.batch.take() {
             Some(p) => p,
-            None => BatchProc::spawn(&self.real_git, &self.git_dir)?,
+            None => {
+                let real_objects = self.common_dir.join("objects");
+                let q = self.quarantine.as_deref().map(|q| (q, real_objects.as_path()));
+                BatchProc::spawn(&self.real_git, &self.git_dir, q)?
+            }
         };
         match proc.send_cmd(verb, oid) {
             Ok((kind, size)) => Ok((proc, kind, size)),
@@ -1113,4 +1203,19 @@ fn any_bytes_are_read_as_a_tree_or_refused() {
         try_it(&tree[..at]);
     }
     assert!(read > 80 * 256 && refused > 2_000, "{read} {refused}");
+}
+
+#[test]
+fn format_alternate_object_dir_quotes_platform_delimiters() {
+    assert_eq!(format_alternate_object_dir(Path::new("/tmp/plain/objects")), OsStr::new("/tmp/plain/objects"));
+    #[cfg(unix)]
+    {
+        assert_eq!(format_alternate_object_dir(Path::new("/tmp/a:b/objects")), OsStr::new("\"/tmp/a:b/objects\""));
+        assert_eq!(format_alternate_object_dir(Path::new("/tmp/a\"b\\c")), OsStr::new("\"/tmp/a\\\"b\\\\c\""));
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(format_alternate_object_dir(Path::new(r"C:\plain\objects")), OsStr::new(r"C:\plain\objects"));
+        assert_eq!(format_alternate_object_dir(Path::new(r"C:\a;b\objects")), OsStr::new("\"C:\\\\a;b\\\\objects\""));
+    }
 }

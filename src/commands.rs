@@ -81,7 +81,7 @@ pub fn fetch(args: &Args) -> Done {
             Ok(())
         }
         Fetched::Refused(code) => {
-            say("this fetch was refused, for the reason above. Nothing of it is in FETCH_HEAD.");
+            say("this fetch was refused, for the reason above. Nothing of it is in FETCH_HEAD. No rejected objects were kept in the object store.");
             // The hook has said what is wrong, so there is no error to report here, only its exit code.
             std::process::exit(code.into());
         }

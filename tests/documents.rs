@@ -154,8 +154,8 @@ fn every_command_and_every_setting_is_described() {
 
     let documents: String = current_documents().into_iter().map(|(_, text)| text).collect();
     let code: String = program().into_iter().map(|(_, text)| text).collect();
-    // With the first one, `git bolt fetch` speaks to its own hook. The other is taken out if it is there: version 5 had it.
-    let ours = ["GIT_BOLT_FETCH_RESULTS", "bolt.notebook"];
+    // With the first two, `git bolt fetch` speaks to its own hook. The other is taken out if it is there: version 5 had it.
+    let ours = ["GIT_BOLT_FETCH_RESULTS", "GIT_BOLT_FETCH_QUARANTINE", "bolt.notebook"];
     for start in ["GIT_BOLT_", "bolt."] {
         let used: BTreeSet<&str> = code.split('"').filter(|text| text.starts_with(start)).flat_map(|text| words(text, start)).collect();
         assert!(used.len() > 3, "{used:?}");

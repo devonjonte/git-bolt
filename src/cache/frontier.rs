@@ -453,6 +453,17 @@ impl Frontier {
     }
 
     pub(crate) fn open(repo: &GitRepo, reuse: bool) -> Option<Self> {
+        if repo.has_quarantine() {
+            // Verify there are no unequal duplicates between quarantined and existing objects before
+            // reusing any cached facts from `common/objects`, and do not publish a seal while
+            // quarantined objects remain outside `common/objects`.
+            if !reuse || !repo.unequal().is_ok_and(BTreeMap::is_empty) {
+                return None;
+            }
+            let mut frontier = Self::of(repo, true)?;
+            frontier.sources = Sources::Uncovered;
+            return Some(frontier);
+        }
         let frontier = Self::of(repo, reuse)?;
         repo.all_copies_are_equal();
         Some(frontier)
@@ -670,5 +681,30 @@ mod tests {
             let _ = tx.send(witness(&p, fp, &mut b));
         });
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("witness blocked on a FIFO").is_none());
+    }
+
+    /// Even with a warm sealed frontier on `objects/`, a quarantined object colliding under an
+    /// existing ID must prevent frontier reuse and be detected by `repo.unequal()`.
+    #[test]
+    fn quarantined_duplicate_object_is_caught_even_with_warm_frontier() {
+        let (mut test, _) = store();
+        let common = test.repo.common_dir.clone();
+        let first_hex = test.repo.write_object(crate::git::ObjKind::Blob, b"honest-blob").unwrap().to_hex();
+        let other_hex = test.repo.write_object(crate::git::ObjKind::Blob, b"evil-blob").unwrap().to_hex();
+        // Publish a warm frontier over `.git/objects`.
+        let frontier = Frontier::open(&test.repo, false).expect("initial frontier");
+        assert!(frontier.publish([1; 32], Vec::new()).is_some());
+
+        // Plant a different loose object under `first_hex` inside a fetch quarantine dir.
+        let q = crate::fsutil::TempDir::create_in(&common, "fetch-quarantine").unwrap();
+        let src_evil = common.join("objects").join(&other_hex[..2]).join(&other_hex[2..]);
+        let dst_sub = q.path().join(&first_hex[..2]);
+        fs::create_dir_all(&dst_sub).unwrap();
+        fs::copy(&src_evil, dst_sub.join(&first_hex[2..])).unwrap();
+
+        test.repo.set_quarantine(Some(q.path().to_path_buf()));
+        assert!(Frontier::open(&test.repo, true).is_none(), "warm frontier must not reuse across quarantined unequal duplicate");
+        let unequal = test.repo.unequal().expect("unequal scan");
+        assert!(!unequal.is_empty(), "quarantined duplicate object must be reported as unequal");
     }
 }

@@ -323,3 +323,154 @@ fn a_fetch_that_leaves_fetch_head_alone_leaves_it_alone() {
         assert!(!pair.fetch_head().exists());
     }
 }
+
+/// Asserts that `oid` is absent from `.git/objects` specifically because Git cannot find it.
+fn assert_object_absent(repo: &Repo<'_>, oid: &str, context: &str) {
+    let said = repo.try_git(&["cat-file", "-t", oid]);
+    assert_ne!(said.code, Some(0), "{context}: {oid} leaked into .git/objects");
+    assert!(
+        said.err.contains("Not a valid object name") || said.err.contains("could not get object info"),
+        "{context}: unexpected cat-file error for {oid}: {}",
+        said.err
+    );
+}
+
+fn assert_no_quarantine_dirs(repo: &Repo<'_>, context: &str) {
+    assert!(
+        fs::read_dir(repo.git_dir()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("git-bolt-fetch-quarantine-")),
+        "{context}: quarantine directory leaked"
+    );
+}
+
+fn assert_evidence_non_empty(repo: &Repo<'_>, context: &str) {
+    let dir = repo.join(".git/bolt-evidence");
+    assert!(dir.is_dir(), "{context}: evidence directory missing");
+    assert!(fs::read_dir(&dir).unwrap().next().is_some(), "{context}: evidence directory is empty");
+}
+
+/// Rejected fetches — loose, packed, or `FETCH_HEAD`-only — leave no rejected objects in `.git/objects`,
+/// leave no quarantine directory behind, preserve non-empty `.git/bolt-evidence/`, and keep `git fsck` clean.
+#[test]
+fn rejected_fetch_leaves_no_objects_in_store() {
+    let sandbox = Sandbox::new();
+    for (n, git) in gits().iter().enumerate() {
+        for (mode, unpack_limit) in [("loose", "100"), ("pack", "1")] {
+            // 1. Forged annotated tag: the rejected tag object must never enter `.git/objects`
+            //    (on older Git that commits `origin/main` in an earlier transaction, only the
+            //    accepted branch commit may be present; `bad_tag` never is).
+            let pair = Pair::new(&sandbox, git, &format!("q-tag-{mode}-{n}"));
+            pair.down.git(&["config", "transfer.unpackLimit", unpack_limit]);
+            pair.down.git(&["config", "fetch.writeCommitGraph", "true"]);
+            let commit_two = pair.up.commit("secret", &format!("forged-{mode}"));
+            pair.tag("v-forged", &wrong_digest());
+            let bad_tag = pair.up.git(&["rev-parse", "refs/tags/v-forged"]);
+
+            let said = pair.bolt(&["fetch", "origin", "--tags"]).fails(2);
+            assert_has(&said, &["v-forged", "No rejected objects were kept in the object store."]);
+            assert_object_absent(&pair.down, &bad_tag, &format!("{mode} forged tag"));
+            assert_eq!(
+                pair.down.try_git(&["cat-file", "-t", &commit_two]).code == Some(0),
+                pair.at("origin/main") == Some(commit_two.clone()),
+                "{mode}: commit present iff its ref was accepted"
+            );
+            assert_evidence_non_empty(&pair.down, mode);
+            assert_no_quarantine_dirs(&pair.down, mode);
+            pair.down.try_git(&["fsck", "--strict"]).ok();
+
+            // 2. Rejected commit (Notebook mismatch): both ref-transaction fetch and FETCH_HEAD-only
+            //    fetch (`--refmap=`) must leave zero rejected commit/blob objects in `.git/objects`.
+            let pair = Pair::new(&sandbox, git, &format!("q-commit-{mode}-{n}"));
+            pair.down.git(&["config", "transfer.unpackLimit", unpack_limit]);
+            pair.down.git(&["config", "fetch.writeCommitGraph", "true"]);
+            let bad_commit = pair.up.commit("secret", &format!("rejected-commit-{mode}"));
+            let bad_blob = pair.up.git(&["rev-parse", "HEAD:secret"]);
+            pair.down.record(ObjKind::Commit, &bad_commit, [9; 32]);
+            for args in [&["fetch", "origin"][..], &["fetch", "--refmap=", "origin", "main"]] {
+                pair.bolt(args).fails(2);
+                for oid in [&bad_commit, &bad_blob] {
+                    assert_object_absent(&pair.down, oid, &format!("{mode} {args:?}"));
+                }
+                assert_evidence_non_empty(&pair.down, &format!("{mode} {args:?}"));
+                assert_no_quarantine_dirs(&pair.down, &format!("{mode} {args:?}"));
+                pair.down.try_git(&["fsck", "--strict"]).ok();
+            }
+        }
+    }
+}
+
+/// Issue #52: after a malicious remote is refused, its objects are not in `.git/objects`, so fetching
+/// from an honest remote works immediately. Under `--all`, an accepted remote keeps its objects while
+/// a refused remote's objects stay out of `.git/objects`.
+#[test]
+fn honest_fetch_succeeds_after_malicious_fetch_is_quarantined() {
+    let sandbox = Sandbox::new();
+    let git = git_program();
+    let good = sandbox.repo("good-up");
+    good.commit("file", "base");
+    let evil = sandbox.clone_of("good-up", "evil-up");
+    let down = sandbox.clone_of("good-up", "client");
+    down.git(&["remote", "add", "evil", evil.to_str().unwrap()]);
+    down.git(&["config", "transfer.unpackLimit", "1"]);
+    down.git(&["config", "fetch.writeCommitGraph", "true"]);
+
+    let good_two = good.commit("file", "honest-two");
+    let good_digest = good.digest(&good_two).text();
+    let tag_name = format!("v2+b3-{good_digest}");
+    good.git(&["tag", &tag_name, &good_two]);
+
+    let evil_two = evil.commit("file", "malicious-two");
+    let evil_blob = evil.git(&["rev-parse", "HEAD:file"]);
+    evil.git(&["tag", &tag_name, &evil_two]);
+
+    // Malicious tag fetch is refused and leaves zero evil objects in `.git/objects` on every Git version.
+    fs::create_dir_all(sandbox.root.join("tmp")).unwrap();
+    let pair = Pair { git: git.clone(), up: evil, down };
+    pair.bolt(&["fetch", "--no-tags", "evil", &format!("refs/tags/{tag_name}:refs/tags/{tag_name}")]).fails(2);
+    assert_object_absent(&pair.down, &evil_two, "malicious tag commit");
+    assert_object_absent(&pair.down, &evil_blob, "malicious tag blob");
+    assert_evidence_non_empty(&pair.down, "malicious tag");
+    assert_no_quarantine_dirs(&pair.down, "malicious tag");
+
+    // Honest fetch succeeds immediately with no manual `git gc --prune=now`.
+    pair.bolt(&["fetch", "origin", "--tags"]).ok();
+    assert_eq!(pair.at(&format!("refs/tags/{tag_name}")), Some(good_two.clone()));
+    assert!(pair.down.try_git(&["cat-file", "-t", &good_two]).code == Some(0));
+
+    // Multi-remote `fetch --all`: `origin` advances cleanly while `evil` is refused via Notebook mismatch.
+    let good_three = good.commit("file", "honest-three");
+    let evil_three = pair.up.commit("file", "malicious-three");
+    let evil_three_blob = pair.up.git(&["rev-parse", "HEAD:file"]);
+    pair.down.record(ObjKind::Commit, &evil_three, [5; 32]);
+    pair.bolt(&["fetch", "--all"]).fails(2);
+    assert_eq!(pair.at("origin/main"), Some(good_three.clone()));
+    assert_eq!(pair.down.try_git(&["cat-file", "-t", &good_three]).code, Some(0));
+    assert_object_absent(&pair.down, &evil_three, "multi-remote rejected commit");
+    assert_object_absent(&pair.down, &evil_three_blob, "multi-remote rejected blob");
+    assert_no_quarantine_dirs(&pair.down, "multi-remote");
+    pair.down.try_git(&["fsck", "--strict"]).ok();
+}
+
+/// Quarantine works inside linked worktrees (`git_dir != common_dir`) and paths containing `:` (Unix).
+#[test]
+fn fetch_quarantine_works_in_linked_worktree_and_colon_path() {
+    let sandbox = Sandbox::new();
+    let git = git_program();
+    let up = sandbox.repo("colon-up");
+    up.commit("file", "one");
+    let down_dir = sandbox.root.join("repo:with:colon");
+    sandbox.git(&sandbox.root, &["clone", "-q", up.to_str().unwrap(), down_dir.to_str().unwrap()]).ok();
+    let wt_dir = sandbox.root.join("linked:wt");
+    sandbox.git(&down_dir, &["worktree", "add", "-q", "-b", "wt", wt_dir.to_str().unwrap()]).ok();
+    let down = Repo { sandbox: &sandbox, dir: wt_dir };
+    fs::create_dir_all(sandbox.root.join("tmp")).unwrap();
+    let pair = Pair { git, up, down };
+
+    let bad = pair.up.commit("file", "bad-in-wt");
+    pair.tag("v-forged", &wrong_digest());
+    pair.bolt(&["fetch", "--no-tags", "origin", "refs/tags/v-forged:refs/tags/v-forged"]).fails(2);
+    assert_object_absent(&pair.down, &bad, "linked worktree rejected tag");
+
+    pair.up.git(&["tag", "-d", "v-forged"]);
+    pair.bolt(&["fetch", "origin"]).ok();
+    assert_eq!(pair.at("origin/main"), Some(bad));
+}
