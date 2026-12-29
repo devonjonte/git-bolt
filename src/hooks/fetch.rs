@@ -182,11 +182,13 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
         .arg(hooks_path)
         // Since Git 2.98, false in the user's configuration would turn off this hook too.
         .args(["-c", "hook.reference-transaction.enabled=true"])
-        // Do not repack, prune, or write a commit-graph inside the quarantine directory.
-        .args(["-c", "gc.auto=0", "-c", "fetch.writeCommitGraph=false"])
+        // Do not repack, prune, run maintenance, or write a commit-graph inside the quarantine directory.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false"])
         .arg("fetch")
         .args(&args[..options])
         .arg("--no-recurse-submodules")
+        .arg("--no-write-commit-graph")
+        .arg("--no-auto-maintenance")
         .args(&args[options..])
         .status()
         .map_err(|e| BoltError::policy(format!("run git fetch: {e}")))?;

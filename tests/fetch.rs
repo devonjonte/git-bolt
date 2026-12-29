@@ -593,3 +593,22 @@ fn dry_run_and_no_write_fetch_head_never_import_unverified_objects_or_claim_veri
         pair.down.try_git(&["fsck", "--strict"]).ok();
     }
 }
+
+/// CLI `--write-commit-graph` and `--auto-maintenance` / `--auto-gc` must not override the
+/// quarantine protections and leave files inside `quarantine/info/` that abort an honest fetch.
+#[test]
+fn fetch_cli_commit_graph_and_maintenance_flags_do_not_break_quarantine() {
+    for git in gits() {
+        let sandbox = Sandbox::new();
+        let pair = Pair::new(&sandbox, &git, "cli-cg");
+        pair.down.git(&["config", "maintenance.auto", "true"]);
+        pair.down.git(&["config", "fetch.writeCommitGraph", "true"]);
+
+        let commit_two = pair.up.commit("file", "two");
+        pair.bolt(&["fetch", "--write-commit-graph", "--auto-maintenance", "--auto-gc", "origin"]).ok();
+        assert_eq!(pair.at("origin/main"), Some(commit_two.clone()));
+        assert_eq!(pair.down.try_git(&["cat-file", "-t", &commit_two]).code, Some(0));
+        assert_no_quarantine_dirs(&pair.down, "cli-cg");
+        pair.down.try_git(&["fsck", "--strict"]).ok();
+    }
+}

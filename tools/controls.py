@@ -375,6 +375,8 @@ of("src/hooks/fetch.rs",
      "        if has_quarantined {", "        if false && has_quarantined {"),
     ("fetch", "--no-write-fetch-head migrates unreferenced quarantined objects alongside verified refs",
      "    if writes_fetch_head {", "    if true || writes_fetch_head {"),
+    ("fetch", "CLI `--write-commit-graph` writes into quarantine and aborts honest fetch",
+     '\n        .arg("--no-write-commit-graph")', ""),
 )
 of("src/hooks/setup.rs",
     ("doctor", "a hook that Git does not run counts as on",
